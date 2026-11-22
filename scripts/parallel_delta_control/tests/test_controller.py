@@ -96,12 +96,16 @@ class ControllerTests(unittest.TestCase):
     def test_feedback_timeout_stops_group(self):
         controller = fake_controller()
         controller.calibrate()
+        controller.hold()
         for motor in controller.motors.values():
             motor.last_update = time.monotonic() - 10.0
         controller._apply_results({}, time.monotonic())
         self.assertFalse(controller.enabled)
-        self.assertIsNotNone(controller.fault)
-        self.assertEqual(controller.snapshot()["state"], "fault")
+        # A feedback dropout stops the group but is not latched as a fault:
+        # the zero is kept and re-verified when feedback returns.
+        self.assertIsNone(controller.fault)
+        self.assertTrue(controller.calibrated)
+        self.assertEqual(controller.snapshot()["state"], "link_lost")
 
     def test_feedback_jump_invalidates_zero_but_keeps_hold(self):
         controller = fake_controller()

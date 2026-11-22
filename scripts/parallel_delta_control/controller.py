@@ -14,7 +14,8 @@ from typing import Any, Iterable
 import numpy as np
 from moteus.protocol import Mode, Register
 
-from backends import MoteusBackend, fault_description, feedback_mode_name
+from backends import (BackendError, MoteusBackend, fault_description,
+                      feedback_mode_name)
 from kinematics import (ForwardResult, KinematicsError, forward_kinematics,
                         home_result, inverse_from_rpy, motor_deg_to_raw_rev,
                         raw_rev_to_motor_deg, verify_inverse,
@@ -55,6 +56,11 @@ class MotorState:
     def controller_fault(self) -> int:
         return int(self.values.get(Register.FAULT, 0) or 0)
 
+    @property
+    def ms_counter(self) -> int | None:
+        value = self.values.get(Register.MILLISECOND_COUNTER)
+        return None if value is None else int(value)
+
 
 @dataclass
 class ExtremeCalibrationProcess:
@@ -86,6 +92,18 @@ class VelocityCommand:
     last_time_s: float
     blocked: bool = False
     moving: bool = False
+    follow_limited: bool = False
+
+
+@dataclass
+class LinkLoss:
+    """Last good feedback before a communication outage."""
+    since: float
+    reason: str
+    was_enabled: bool
+    raw_rev: dict[int, float]
+    ms_counter: dict[int, int | None]
+    update_time: dict[int, float]
 
 
 def _json_safe(value: Any) -> Any:
@@ -159,6 +177,9 @@ class MechanismController:
         self._last_feedback_jump: dict[str, Any] | None = None
         self._extreme_calibration: ExtremeCalibrationProcess | None = None
         self._last_extreme_calibration: dict[str, Any] | None = None
+        self._link_loss: LinkLoss | None = None
+        self._link_recoveries = 0
+        self._last_link_recovery: dict[str, Any] | None = None
 
     @property
     def ids(self) -> tuple[int, int, int]:
@@ -207,13 +228,20 @@ class MechanismController:
                 if elapsed > 0:
                     self._loop_hz += (1.0 / elapsed - self._loop_hz) * 0.05
             self._last_loop = started
+            phase = "logic"
             try:
                 if not self.backend.is_open:
+                    if self._link_loss is None and self.calibrated and \
+                            self._extreme_calibration is None:
+                        self._enter_link_loss("后端已关闭")
+                    phase = "open"
                     await self.backend.open()
+                    phase = "logic"
                     self._reconnects += 1
                     if self.backend.simulation:
                         self._sim_auto_calibrated = False
-                    self._invalidate_calibration("后端已重新连接，必须重新直立标定")
+                    if self._link_loss is None:
+                        self._invalidate_calibration("后端已重新连接，必须重新直立标定")
                 process = self._extreme_calibration
                 command_stop = not self.enabled and process is None
                 velocity_only = (process is not None and
@@ -231,11 +259,13 @@ class MechanismController:
                 current_limit_scale = (self._global_current_limit_scale()
                                        if process is None else
                                        self.config.calibration.current_limit_scale)
+                phase = "cycle"
                 results = await self.backend.cycle(
                     targets, self._cycle_safety(), command_stop=command_stop,
                     velocities_rev_s=velocities,
                     current_limit_scale=current_limit_scale,
                     velocity_only=velocity_only)
+                phase = "logic"
                 self._apply_results(results, time.monotonic())
                 if (self.backend.simulation and self.auto_calibrate_simulation and
                         self._extreme_calibration is None and
@@ -250,11 +280,18 @@ class MechanismController:
                     self._service_clear_and_hold(time.monotonic())
             except Exception as exc:
                 self._timeouts += 1
-                log.warning("控制/通信周期异常：%s", exc)
-                self.enabled = False
-                self._trajectory = None
-                self._clear_and_hold = False
-                self._invalidate_calibration(f"通信/控制异常：{exc}")
+                log.warning("控制/通信周期异常（%s）：%s", phase, exc)
+                communication = phase in ("open", "cycle") or isinstance(exc, BackendError)
+                if communication and (self._link_loss is not None or (
+                        self.calibrated and self._extreme_calibration is None)):
+                    # A dropped CAN frame or bus-off is not evidence that the
+                    # zero is wrong; stop now and verify it on reconnection.
+                    self._enter_link_loss(f"通信异常：{exc}")
+                else:
+                    self.enabled = False
+                    self._trajectory = None
+                    self._clear_and_hold = False
+                    self._invalidate_calibration(f"通信/控制异常：{exc}")
                 for motor in self.motors.values():
                     motor.online = False
                     motor.raw_target_rev = None
@@ -269,7 +306,7 @@ class MechanismController:
         for motor_id, motor in self.motors.items():
             if motor_id not in results:
                 if self.calibrated and self._fresh(motor, now) is False and motor.ever_online:
-                    self._trip(f"电机 {motor_id} 反馈过期/离线")
+                    self._enter_link_loss(f"电机 {motor_id} 反馈过期/离线")
                 continue
             values = results[motor_id]
             position = float(values.get(Register.POSITION, math.nan))
@@ -292,8 +329,11 @@ class MechanismController:
                            f"{feedback_mode_name(values)} "
                            f"fault={fault_description(motor.controller_fault)}")
         if not self._all_fresh():
-            if self.calibrated and self.enabled:
-                self._trip("三电机反馈不完整，协调运动已停止")
+            if self.calibrated and (self.enabled or self._link_loss is not None):
+                self._enter_link_loss("三电机反馈不完整，协调运动已停止")
+            return
+        if self._link_loss is not None:
+            self._verify_link_recovery(now)
             return
         if self.calibrated:
             self._update_actual_pose(now)
@@ -351,10 +391,30 @@ class MechanismController:
         self._previous_actual_motor = motor_deg.copy()
         self._previous_feedback_time = now
 
+    def _zero_velocity_is_hold(self, values: np.ndarray) -> bool:
+        """A [0,0,0] velocity command means "hold where you are".
+
+        Hold at the measured position, not at the integrated velocity target
+        (which may lead feedback by up to the follow-error bound), and leave
+        velocity mode.  Zero never energises a stopped group: releasing a
+        slider after Stop must not re-enable the motors.
+        """
+        if np.any(values != 0.0):
+            return False
+        if not self.enabled:
+            self._velocity_command = None
+            self.message = "速度为零且当前失能：保持失能（如需保持请执行 hold）"
+            return True
+        self.hold()
+        self.message = "速度归零：在当前位置保持"
+        return True
+
     def set_motor_velocity(self, motor_rev_s: Iterable[float]) -> None:
         values = np.asarray(list(motor_rev_s), dtype=float).reshape(3)
         if not np.all(np.isfinite(values)):
             raise ControlError("电机速度必须是三个有限数")
+        if self._zero_velocity_is_hold(values):
+            return
         self._check_ready()
         limit = self.config.safety.velocity_motor_max_rev_s
         values = np.clip(values, -limit, limit)
@@ -373,6 +433,8 @@ class MechanismController:
         values = np.asarray(list(rpy_deg_s), dtype=float).reshape(3)
         if not np.all(np.isfinite(values)):
             raise ControlError("RPY 速度必须是三个有限数")
+        if self._zero_velocity_is_hold(values):
+            return
         self._check_ready()
         limit = self.config.safety.velocity_rpy_max_deg_s
         values = np.clip(values, -limit, limit)
@@ -443,14 +505,28 @@ class MechanismController:
         now = time.monotonic()
         dt = max(0.0, min(now - command.last_time_s, 0.25))
         command.last_time_s = now
-        command.position_rev = command.position_rev + raw * dt
+        integrated = command.position_rev + raw * dt
+        # Bound the lead over measured feedback: a stalled or obstructed axis
+        # must not wind the target up, or it lunges once released.  Limits
+        # above are evaluated on the measured pose, so this also bounds how
+        # far the target can pass an RPY limit.
+        actual = self._raw_positions()
+        follow = self.config.safety.velocity_follow_error_deg / 360.0
+        bounded = np.clip(integrated, actual - follow, actual + follow)
         # Keep the integrated position target itself inside the motor limits.
         lower = self.zero_rev + self.directions * np.asarray(
             self.config.safety.motor_min_deg) / 360.0
         upper = self.zero_rev + self.directions * np.asarray(
             self.config.safety.motor_max_deg) / 360.0
-        command.position_rev = np.clip(
-            command.position_rev, np.minimum(lower, upper), np.maximum(lower, upper))
+        bounded = np.clip(bounded, np.minimum(lower, upper), np.maximum(lower, upper))
+        limited = np.abs(bounded - integrated) > 1e-12
+        command.position_rev = bounded
+        command.follow_limited = bool(np.any(limited))
+        if command.follow_limited:
+            # No velocity feed-forward pushing an axis that cannot follow.
+            raw = np.where(limited, 0.0, raw)
+            command.moving = bool(np.any(np.abs(raw) > 1e-12))
+            self.message = "速度目标领先反馈已达跟随误差上限，可能受阻；该轴暂停前进"
         return {motor_id: float(value) for motor_id, value in zip(self.ids, raw)}
 
     def _current_limited_torque(self, existing_nm: float | None) -> float | None:
@@ -681,7 +757,104 @@ class MechanismController:
             self.enabled = True
             self.message = "故障已清除，在当前位置保持"
 
+    def _enter_link_loss(self, reason: str) -> None:
+        """Stop motion but keep the software zero until reconnection is verified."""
+        if self._link_loss is None:
+            self._link_loss = LinkLoss(
+                since=time.monotonic(), reason=reason, was_enabled=self.enabled,
+                raw_rev={motor_id: motor.raw_position_rev
+                         for motor_id, motor in self.motors.items()},
+                ms_counter={motor_id: motor.ms_counter
+                            for motor_id, motor in self.motors.items()},
+                update_time={motor_id: motor.last_update
+                             for motor_id, motor in self.motors.items()})
+            log.warning("通信中断，保留零位等待校验：%s", reason)
+        self.enabled = False
+        self._trajectory = None
+        self._velocity_command = None
+        self._clear_and_hold = False
+        for motor in self.motors.values():
+            motor.raw_target_rev = None
+        self.message = f"通信中断（{reason}），已停止；零位保留，恢复后自动校验"
+
+    def _calibrated_raw_range(self) -> tuple[np.ndarray, np.ndarray]:
+        """Raw-rev window in which feedback may legitimately lie."""
+        margin = self.config.safety.link_recovery_range_margin_deg / 360.0
+        extreme = self._last_extreme_calibration
+        if (extreme is not None and "positive_rev" in extreme and "negative_rev" in extreme
+                and np.allclose(extreme.get("zero_rev", np.nan), self.zero_rev)):
+            ends = (np.asarray(extreme["positive_rev"]), np.asarray(extreme["negative_rev"]))
+        else:
+            ends = (self.zero_rev + self.directions * np.asarray(
+                        self.config.safety.motor_min_deg) / 360.0,
+                    self.zero_rev + self.directions * np.asarray(
+                        self.config.safety.motor_max_deg) / 360.0)
+        return np.minimum(*ends) - margin, np.maximum(*ends) + margin
+
+    def _verify_link_recovery(self, now: float) -> None:
+        loss = self._link_loss
+        assert loss is not None
+        safety = self.config.safety
+        problems = []
+        for motor_id in self.ids:
+            motor = self.motors[motor_id]
+            before, after = loss.ms_counter.get(motor_id), motor.ms_counter
+            if before is None or after is None:
+                problems.append(f"电机 {motor_id} 未返回毫秒计数器，无法排除重启")
+                continue
+            device_s = ((after - before) % (1 << 32)) / 1000.0
+            host_s = motor.last_update - loss.update_time[motor_id]
+            if abs(device_s - host_s) > safety.link_recovery_clock_tol_s + 0.02 * host_s:
+                problems.append(f"电机 {motor_id} 计数器前进 {device_s:.3f} s，"
+                                f"主机经过 {host_s:.3f} s，疑似重启/复位")
+        raw = self._raw_positions()
+        lower, upper = self._calibrated_raw_range()
+        for index, motor_id in enumerate(self.ids):
+            if not lower[index] <= raw[index] <= upper[index]:
+                problems.append(f"电机 {motor_id} 位置 {raw[index]:+.4f} rev 超出标定范围 "
+                                f"[{lower[index]:+.4f}, {upper[index]:+.4f}]")
+        motor_deg = raw_rev_to_motor_deg(raw, self.zero_rev, self.directions)
+        result = None
+        if not problems:
+            try:
+                result = forward_kinematics(
+                    self.config, motor_deg,
+                    np.zeros(3) if self._previous_actual_motor is None
+                    else self._previous_actual_motor,
+                    np.eye(3) if self.actual_result is None else self.actual_result.rotation,
+                    rpy_margin_deg=safety.feedback_rpy_margin_deg + float(
+                        np.max(self._path_rpy_allowance)),
+                    enforce_limits=False)
+            except KinematicsError as exc:
+                problems.append(f"反馈正解失败：{exc}")
+        outage_s = now - loss.since
+        self._last_link_recovery = {
+            "reason": loss.reason, "outage_s": outage_s,
+            "ok": not problems, "problems": problems,
+        }
+        self._link_loss = None
+        if problems:
+            log.warning("通信恢复但零位校验失败：%s", "；".join(problems))
+            self._invalidate_calibration(
+                "通信恢复但零位校验失败，必须重新标定：" + "；".join(problems))
+            return
+        assert result is not None
+        self._link_recoveries += 1
+        self.actual_result = result
+        self.target_result = copy.deepcopy(result)
+        self._previous_actual_motor = motor_deg.copy()
+        self._previous_feedback_time = now
+        prefix = f"通信已恢复（中断 {outage_s:.2f} s），零位校验通过"
+        log.info("%s", prefix)
+        if loss.was_enabled and self.fault is None:
+            self._capture_hold_targets()
+            self.enabled = True
+            self.message = prefix + "，在当前位置保持"
+        else:
+            self.message = prefix + "，保持失能"
+
     def _invalidate_calibration(self, message: str) -> None:
+        self._link_loss = None
         self._velocity_command = None
         self._extreme_calibration = None
         self.calibrated = False
@@ -792,6 +965,8 @@ class MechanismController:
             self.target_result = copy.deepcopy(self.actual_result)
 
     def stop(self) -> None:
+        if self._link_loss is not None:
+            self._link_loss.was_enabled = False  # an explicit stop wins over auto-hold
         self._velocity_command = None
         self._extreme_calibration = None
         self.enabled = False
@@ -1026,6 +1201,8 @@ class MechanismController:
     def _state_name(self) -> str:
         if self.fault:
             return "fault"
+        if self._link_loss is not None:
+            return "link_lost"
         if not self.backend.is_open or not any(m.online for m in self.motors.values()):
             return "disconnected"
         if self._extreme_calibration is not None:
@@ -1121,6 +1298,8 @@ class MechanismController:
                 "values": None if self._velocity_command is None else self._velocity_command.values,
                 "position_rev": None if self._velocity_command is None else self._velocity_command.position_rev,
                 "blocked": False if self._velocity_command is None else self._velocity_command.blocked,
+                "follow_limited": False if self._velocity_command is None
+                else self._velocity_command.follow_limited,
             },
             "backend": {
                 "open": self.backend.is_open,
@@ -1128,6 +1307,14 @@ class MechanismController:
                 "cycle_ms": self._cycle_ms,
                 "timeouts": self._timeouts,
                 "reconnects": self._reconnects,
+            },
+            "link": {
+                "lost": self._link_loss is not None,
+                "reason": None if self._link_loss is None else self._link_loss.reason,
+                "since_s": None if self._link_loss is None
+                else now - self._link_loss.since,
+                "recoveries": self._link_recoveries,
+                "last_recovery": self._last_link_recovery,
             },
             "timestamp": now,
         })

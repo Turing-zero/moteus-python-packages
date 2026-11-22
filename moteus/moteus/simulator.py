@@ -154,6 +154,7 @@ class ControllerState:
     vel_integral: float = 0.0  # 速度误差积分（对应固件 velocity_integral_Nm）
 
     _last_t: float = dataclasses.field(default_factory=time.monotonic)
+    _boot_t: float = dataclasses.field(default_factory=time.monotonic)
 
     # ------------------------------------------------------------------ #
 
@@ -289,6 +290,9 @@ class ControllerState:
             Register.TEMPERATURE:       self.temperature,
             Register.FAULT:             self.fault,
             Register.TRAJECTORY_COMPLETE: self.trajectory_complete,
+            # Free-running uptime like the firmware; a new state == a reboot.
+            Register.MILLISECOND_COUNTER: int(
+                (time.monotonic() - self._boot_t) * 1000.0) & 0x7fffffff,
             Register.MOTOR_TEMPERATURE: self.temperature + 5.0,
             Register.HOME_STATE:        0,
             Register.REZERO_STATE:      0,

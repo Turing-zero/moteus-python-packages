@@ -178,6 +178,15 @@ class SafetyParams:
     command_complete_tol_deg: float = 1.0
     velocity_motor_max_rev_s: float = 0.5
     velocity_rpy_max_deg_s: float = 10.0
+    # Velocity mode integrates a position target; never let it lead the
+    # measured motor position by more than this (motor degrees), so a stall
+    # cannot wind the target up beyond the workspace.
+    velocity_follow_error_deg: float = 30.0
+    # After a communication loss the software zero is kept only if every
+    # controller's millisecond counter advanced consistently with host time
+    # (no reboot) and the feedback still lies in the calibrated range.
+    link_recovery_clock_tol_s: float = 0.5
+    link_recovery_range_margin_deg: float = 20.0
 
     def validate(self) -> None:
         for name in ("roll_limit_deg", "pitch_limit_deg", "yaw_limit_deg",
@@ -187,8 +196,10 @@ class SafetyParams:
                      "control_rate_hz", "state_publish_hz", "fk_tolerance",
                      "fk_path_step_deg", "max_pose_step_deg", "max_feedback_step_deg",
                      "command_complete_tol_deg", "velocity_motor_max_rev_s",
-                     "velocity_rpy_max_deg_s"):
+                     "velocity_rpy_max_deg_s", "velocity_follow_error_deg",
+                     "link_recovery_clock_tol_s"):
             _finite(name, getattr(self, name), positive=True)
+        _finite("link_recovery_range_margin_deg", self.link_recovery_range_margin_deg, lo=0.0)
         _finite("feedback_rpy_margin_deg", self.feedback_rpy_margin_deg, lo=0.0)
         _finite("min_condition", self.min_condition, 0.0, 1.0)
         if isinstance(self.fk_max_iterations, bool) or not isinstance(self.fk_max_iterations, int) \

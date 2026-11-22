@@ -31,7 +31,9 @@
       fk_tolerance: 1e-9, fk_max_iterations: 300,
       fk_path_step_deg: 2, max_pose_step_deg: 300, max_feedback_step_deg: 1000,
       command_complete_tol_deg: 1,
-      velocity_motor_max_rev_s: 0.5, velocity_rpy_max_deg_s: 10
+      velocity_motor_max_rev_s: 0.5, velocity_rpy_max_deg_s: 10,
+      velocity_follow_error_deg: 30, link_recovery_clock_tol_s: 0.5,
+      link_recovery_range_margin_deg: 20
     },
     calibration: {
       velocity_rev_s: 1.5, accel_rev_s2: 3, drive_current_a: 0.5,
@@ -104,7 +106,10 @@
         { name: "max_feedback_step_deg", label: "最大反馈跳变", unit: "deg", min: 0.000001 },
         { name: "command_complete_tol_deg", label: "轨迹完成容差", unit: "deg", min: 0.000001 },
         { name: "velocity_motor_max_rev_s", label: "速度接口电机上限", unit: "rev/s", min: 0.000001 },
-        { name: "velocity_rpy_max_deg_s", label: "速度接口 RPY 上限", unit: "±deg/s", min: 0.000001 }
+        { name: "velocity_rpy_max_deg_s", label: "速度接口 RPY 上限", unit: "±deg/s", min: 0.000001 },
+        { name: "velocity_follow_error_deg", label: "速度目标最大跟随误差", unit: "motor deg", min: 0.000001 },
+        { name: "link_recovery_clock_tol_s", label: "断链恢复计数器容差", unit: "s", min: 0.000001 },
+        { name: "link_recovery_range_margin_deg", label: "断链恢复位置裕量", unit: "motor deg", min: 0 }
       ]
     },
     {
@@ -356,7 +361,7 @@
     const labels = {
       idle: "空闲", ready: "就绪", running: "运行中", moving: "运动中",
       holding: "保持", stopped: "已停止", calibrating: "标定中", uncalibrated: "未标定",
-      fault: "故障", disabled: "未使能", initializing: "初始化"
+      fault: "故障", link_lost: "通信中断", disabled: "未使能", initializing: "初始化"
     };
     return labels[value] || formatValue(value);
   }

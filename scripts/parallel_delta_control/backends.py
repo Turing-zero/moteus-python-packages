@@ -25,6 +25,10 @@ def make_query_resolution() -> moteus.QueryResolution:
     query.d_current = mp.F32
     query.trajectory_complete = mp.INT8
     query.abs_position = mp.F32
+    # Instance attribute: never mutate the shared class-level dict.  The
+    # free-running counter lets the controller detect a reboot across a
+    # communication outage (a reboot resets it; a CAN dropout does not).
+    query._extra = {Register.MILLISECOND_COUNTER: mp.INT32}
     return query
 
 

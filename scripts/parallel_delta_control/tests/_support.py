@@ -68,7 +68,7 @@ def fake_controller(config=None):
 
 
 def feed(controller, raw_positions, mode=Mode.STOPPED, fault=0,
-         velocities=None, torques=None, q_currents=None):
+         velocities=None, torques=None, q_currents=None, ms_counters=None):
     velocities = [0.0] * 3 if velocities is None else list(velocities)
     torques = [0.0] * 3 if torques is None else list(torques)
     q_currents = [0.0] * 3 if q_currents is None else list(q_currents)
@@ -87,6 +87,9 @@ def feed(controller, raw_positions, mode=Mode.STOPPED, fault=0,
             Register.TEMPERATURE: 30.0,
             Register.TRAJECTORY_COMPLETE: 1,
         }
+        if ms_counters is not None:
+            motor.values[Register.MILLISECOND_COUNTER] = int(
+                ms_counters[controller.ids.index(motor_id)])
         motor.online = True
         motor.ever_online = True
         motor.last_update = now
