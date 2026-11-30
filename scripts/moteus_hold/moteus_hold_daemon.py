@@ -48,7 +48,14 @@ _REPO_MOTEUS = os.path.join(
 if os.path.isfile(os.path.join(_REPO_MOTEUS, 'moteus', '__init__.py')):
     sys.path.insert(0, _REPO_MOTEUS)
 
-import moteus
+try:
+    import moteus
+except ImportError:
+    sys.exit(
+        f'找不到 moteus（当前解释器 {sys.executable}，用户 uid={os.getuid()}）。\n'
+        '若 moteus 是以普通用户 pip install --user 安装的，sudo 运行时 root 看不到，可用:\n'
+        '  sudo env PYTHONPATH="$(python3 -m site --user-site)" python3 '
+        + os.path.abspath(__file__) + ' ...')
 from moteus import multiplex as mp
 from moteus.protocol import Mode, Register
 
@@ -244,6 +251,13 @@ class HoldDaemon:
         if self.args.sim:
             return True
         return os.path.exists(f'/sys/class/net/{self.args.channel}')
+
+    def _iface_up(self) -> bool:
+        try:
+            with open(f'/sys/class/net/{self.args.channel}/flags') as f:
+                return bool(int(f.read().strip(), 16) & 0x1)   # IFF_UP
+        except (OSError, ValueError):
+            return False
 
     def _open_transport(self) -> None:
         if self.args.sim:
@@ -482,6 +496,17 @@ class HoldDaemon:
                 log.error('打开 %s 失败: %s', self.args.channel, e)
                 self._close_transport()
                 await asyncio.sleep(2.0)
+                return
+            if not self.args.sim and not self._iface_up():
+                # 接口配置失败时不要继续收发（只会刷 Network is down）
+                log.error(
+                    '%s 未能 up（见上方 socketcan startup failed 的原因；'
+                    '例如适配器不支持 CAN-FD 时需 --disable-brs 且手动配置为经典 CAN），'
+                    '5 s 后重试。手动检查: sudo ip link set %s up type can '
+                    'bitrate 1000000 dbitrate 5000000 fd on',
+                    self.args.channel, self.args.channel)
+                self._close_transport()
+                await asyncio.sleep(5.0)
                 return
 
         online = [m for m in self.motors.values() if m.online]

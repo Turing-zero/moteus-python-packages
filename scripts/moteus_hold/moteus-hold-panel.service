@@ -1,0 +1,25 @@
+# moteus 网页控制面板（由 install.sh 填入 @USER@ 等占位符后安装）
+[Unit]
+Description=moteus hold web panel
+Documentation=file://@DIR@/README.md
+After=moteus-hold.service
+Wants=moteus-hold.service
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+EnvironmentFile=-/etc/default/moteus-hold-panel
+# 守护进程的 socket 还没出现时 panel 会退出，由 Restart 重试
+ExecStart=@PYTHON@ -u @DIR@/moteus_holdpanel.py $MOTEUS_PANEL_ARGS
+Restart=always
+RestartSec=3
+
+# 面板只转发命令，不需要任何特权
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target

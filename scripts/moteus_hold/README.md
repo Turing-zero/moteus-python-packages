@@ -7,6 +7,8 @@
 |------|------|
 | `moteus_hold_daemon.py` | 守护进程（控制循环 + Unix socket 调试接口） |
 | `moteus_holdctl.py` | 调试命令行（交互模式 / 单条命令 / 键盘点动） |
+| `moteus_holdpanel.py` | 网页控制面板（浏览器键盘点动，适合远程） |
+| `moteus-hold-panel.service` / `.default` | 面板的 systemd 服务模板 / 参数文件（`install.sh` 一并安装并自启） |
 | `moteus-hold.service` | systemd 服务模板 |
 | `moteus-hold.default` | 参数文件模板，安装到 `/etc/default/moteus-hold` |
 | `install.sh` / `uninstall.sh` | 安装 / 卸载服务 |
@@ -75,6 +77,8 @@ python3 moteus_holdctl.py                       # 另开一个终端
 
 # 真实总线（手动运行时配置接口需要权限，用 sudo）
 sudo python3 moteus_hold_daemon.py --channel can1 --ids 1,2,3
+# moteus 是普通用户 pip install --user 装的话，root 看不到，需要把用户 site 传进去：
+sudo env PYTHONPATH="$(python3 -m site --user-site)" python3 moteus_hold_daemon.py --channel can1 --ids 1,2,3
 ```
 
 手动运行时 socket 默认在 `/tmp/moteus-hold.sock`，`moteus_holdctl.py` 会自动找到。
@@ -99,6 +103,7 @@ sudo systemctl restart moteus-hold
 
 ```bash
 systemctl status moteus-hold
+journalctl -u moteus-hold-panel -f     # 面板日志
 journalctl -u moteus-hold -f           # 上线/离线、模式切换、故障、调试命令都会记录
 sudo systemctl restart moteus-hold
 sudo systemctl stop moteus-hold        # 默认向电机发 stop（--on-exit none 则交给看门狗）
@@ -154,6 +159,24 @@ vel_lim 0.5  acc_lim 2  max_tq ---  max_step 0.25  max_move 1
 
 键盘点动（`jog`）：数字键选电机、`a` 全部、`↑`/`+` 正向、`↓`/`-` 反向、
 `[` `]` 步长减半/加倍、`h` 保持、`x` 释放、`c` 清故障、`q` 退出。
+
+## 网页面板（远程键盘操作）
+
+```bash
+# 用 install.sh 安装后面板已随开机自启（服务 moteus-hold-panel），参数在 /etc/default/moteus-hold-panel。
+# 手动运行:
+python3 moteus_holdpanel.py                    # 在运行守护进程的机器上，监听 127.0.0.1:8080
+ssh -L 8080:127.0.0.1:8080 <部署机>            # 在你的电脑上开隧道，浏览器打开 http://127.0.0.1:8080
+```
+
+按键（电机按 ID 升序对应第 1/2/3 个）：`w`/`s` 第 1 个正/反向，`d`/`a` 第 2 个正/反向，
+`e`/`q` 第 3 个正/反向；`[` `]` 步长减半/加倍；`h` 全部保持，`x` 全部释放，`c` 清故障。
+按住键会按系统重复速率连续点动，松开即停（每次只改目标位置，仍受 `max_step`/`max_move`/软件限位约束）。
+
+- 面板只开放 `status/step/hold/stop/clear`，不能改 `param`/`limit`。
+- 默认只监听本机，推荐用 SSH 隧道。要直接暴露到局域网必须带口令：
+  `--host 0.0.0.0 --token <口令>`，访问 `http://<部署机>:8080/?token=<口令>`（HTTP 明文，仅限可信网络）。
+- 与 `moteus-holdctl` 一样需以能访问 `/run/moteus-hold/ctl.sock` 的用户运行。
 
 ## 行为与安全
 

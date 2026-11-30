@@ -70,7 +70,7 @@ then
   exit 1
 fi
 
-chmod +x "$DIR/moteus_hold_daemon.py" "$DIR/moteus_holdctl.py"
+chmod +x "$DIR/moteus_hold_daemon.py" "$DIR/moteus_holdctl.py" "$DIR/moteus_holdpanel.py"
 
 sed -e "s|@USER@|$RUN_USER|g" -e "s|@GROUP@|$RUN_GROUP|g" \
     -e "s|@PYTHON@|$PYTHON|g" -e "s|@DIR@|$DIR|g" \
@@ -84,17 +84,33 @@ else
   echo "已写入 /etc/default/moteus-hold"
 fi
 
+sed -e "s|@USER@|$RUN_USER|g" -e "s|@GROUP@|$RUN_GROUP|g" \
+    -e "s|@PYTHON@|$PYTHON|g" -e "s|@DIR@|$DIR|g" \
+    "$DIR/moteus-hold-panel.service" > /etc/systemd/system/moteus-hold-panel.service
+echo "已写入 /etc/systemd/system/moteus-hold-panel.service"
+
+# 参数文件可能含 token，仅 root 和服务用户组可读
+if [ -f /etc/default/moteus-hold-panel ]; then
+  echo "保留已有的 /etc/default/moteus-hold-panel"
+else
+  install -m 0640 -o root -g "$RUN_GROUP" "$DIR/moteus-hold-panel.default" /etc/default/moteus-hold-panel
+  echo "已写入 /etc/default/moteus-hold-panel"
+fi
+
 ln -sf "$DIR/moteus_holdctl.py" /usr/local/bin/moteus-holdctl
 echo "已创建命令 moteus-holdctl"
 
 systemctl daemon-reload
-systemctl enable moteus-hold.service
+systemctl enable moteus-hold.service moteus-hold-panel.service
 if [ "$START" -eq 1 ]; then
   systemctl restart moteus-hold.service
+  systemctl restart moteus-hold-panel.service
   sleep 1
   systemctl --no-pager --lines=15 status moteus-hold.service || true
+  systemctl --no-pager --lines=8 status moteus-hold-panel.service || true
 fi
 
 echo
-echo "完成。查看日志: journalctl -u moteus-hold -f"
+echo "完成。查看日志: journalctl -u moteus-hold -f      面板: journalctl -u moteus-hold-panel -f"
+echo "网页面板:     http://127.0.0.1:8080（默认仅本机，远程用 SSH 隧道，见 /etc/default/moteus-hold-panel）"
 echo "调试:         moteus-holdctl（需以 $RUN_USER 或其所在组的用户运行）"

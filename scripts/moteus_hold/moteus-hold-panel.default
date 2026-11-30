@@ -1,0 +1,9 @@
+# moteus-hold-panel 参数（安装到 /etc/default/moteus-hold-panel）
+# 修改后执行: sudo systemctl restart moteus-hold-panel
+#
+# 默认只监听本机，远程用 SSH 隧道访问:
+#   ssh -L 8080:127.0.0.1:8080 <部署机>   然后浏览器打开 http://127.0.0.1:8080
+# 要直接暴露到局域网，必须带 --token（HTTP 明文，仅限可信网络）:
+#   MOTEUS_PANEL_ARGS="--host 0.0.0.0 --port 8080 --token 换成你自己的口令"
+# 访问: http://<部署机>:8080/?token=<口令>
+MOTEUS_PANEL_ARGS="--host 127.0.0.1 --port 8080"
