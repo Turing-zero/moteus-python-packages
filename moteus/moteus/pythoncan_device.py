@@ -50,15 +50,53 @@ def _socketcan_driver(interface: str) -> typing.Optional[str]:
     return os.path.basename(os.path.realpath(path))
 
 
-def _socketcan_info_data(interface: str) -> typing.Dict[str, typing.Any]:
-    """Return iproute2's CAN 'info_data' for an interface ({} on failure)."""
+def _socketcan_link(interface: str) -> typing.Dict[str, typing.Any]:
+    """Return iproute2's JSON link description ({} on failure)."""
     try:
         out = subprocess.run(
             ['ip', '-json', '-details', 'link', 'show', interface],
             check=True, capture_output=True, text=True).stdout
-        return json.loads(out)[0]['linkinfo']['info_data']
+        return json.loads(out)[0]
     except Exception:
         return {}
+
+
+def _socketcan_info_data(interface: str) -> typing.Dict[str, typing.Any]:
+    """Return iproute2's CAN 'info_data' for an interface ({} on failure)."""
+    try:
+        return _socketcan_link(interface)['linkinfo']['info_data']
+    except Exception:
+        return {}
+
+
+def _socketcan_already_configured(link: typing.Dict[str, typing.Any],
+                                  bitrate: int, data_bitrate: int,
+                                  fd: bool) -> bool:
+    """True if the link is already up with the requested bitrates/FD mode.
+
+    Taking such a link down to reconfigure it gains nothing, and when we
+    lack privileges (or the driver rejects an option such as restart-ms)
+    it would leave a working, manually configured interface down.
+    """
+    try:
+        if 'UP' not in link.get('flags', []):
+            return False
+        info = link['linkinfo']['info_data']
+        # A bus-off controller stays administratively UP but never
+        # transmits again unless restarted (gs_usb has no restart-ms), so
+        # it must go through down/up rather than be accepted as-is.
+        if info.get('state') in ('BUS-OFF', 'STOPPED'):
+            return False
+        if int(info['bittiming']['bitrate']) != int(bitrate):
+            return False
+        is_fd = 'FD' in info.get('ctrlmode', [])
+        if is_fd != fd:
+            return False
+        if fd and int(info['data_bittiming']['bitrate']) != int(data_bitrate):
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def _is_peak_socketcan(interface: str,
@@ -116,19 +154,33 @@ def _maybe_start_socketcan(interface: str, bus_kwargs: typing.Dict[str, typing.A
             candidates.append(sudo + args)
         candidates.append(args)
 
-        last_error = None
+        first_error = None
         for cmd in candidates:
             try:
                 subprocess.run(cmd, check=True, capture_output=True, text=True)
                 return
             except Exception as e:
-                last_error = e
-        if require_success and last_error:
-            raise last_error
+                # Report the first (sudo) failure: the unprivileged
+                # fallback always fails with "Operation not permitted",
+                # which would hide the kernel's real reason.
+                if first_error is None:
+                    first_error = e
+        if require_success and first_error:
+            raise first_error
 
+    if _socketcan_already_configured(
+            _socketcan_link(interface), bitrate, data_bitrate, fd):
+        return
+
+    taken_down = False
     try:
         # Reconfigure deterministically: down -> type/bitrate -> up
-        _run_ip(['ip', 'link', 'set', interface, 'down'], require_success=False)
+        try:
+            _run_ip(['ip', 'link', 'set', interface, 'down'],
+                    require_success=True)
+            taken_down = True
+        except Exception:
+            pass
 
         configure_cmd = ['ip', 'link', 'set', interface, 'type', 'can']
 
@@ -169,15 +221,38 @@ def _maybe_start_socketcan(interface: str, bus_kwargs: typing.Dict[str, typing.A
             if data_sample_point_text:
                 configure_cmd.extend(['dsample-point', data_sample_point_text])
         if restart_ms is not None:
-            configure_cmd.extend(['restart-ms', str(int(restart_ms))])
-        _run_ip(configure_cmd, require_success=True)
+            try:
+                _run_ip(configure_cmd + ['restart-ms', str(int(restart_ms))],
+                        require_success=True)
+            except Exception as e:
+                # Some drivers (e.g. gs_usb/candle) have no bus-off
+                # restart support and reject restart-ms with EOPNOTSUPP.
+                import logging
+                reason = (getattr(e, 'stderr', None) or str(e)).strip()
+                logging.warning(
+                    f"{interface}: restart-ms rejected ({reason}); "
+                    "configuring without bus-off auto restart")
+                _run_ip(configure_cmd, require_success=True)
+        else:
+            _run_ip(configure_cmd, require_success=True)
         _run_ip(['ip', 'link', 'set', interface, 'up'], require_success=True)
     except Exception as e:
         import logging
+        # The kernel's reason (e.g. "Operation not supported" for 'fd on'
+        # on a classic-only adapter) is only in ip's stderr.
+        detail = (getattr(e, 'stderr', None) or '').strip()
         logging.warning(
-            f"socketcan startup failed for {interface}: {e}. "
-            "Please check permissions or configure interface manually.",
-            exc_info=True)
+            f"socketcan startup failed for {interface}: {e}"
+            f"{' (' + detail + ')' if detail else ''}. "
+            "Please check permissions or configure interface manually.")
+        if taken_down:
+            # Don't leave the interface down just because reconfiguring
+            # failed; its previous settings may still be usable.
+            try:
+                _run_ip(['ip', 'link', 'set', interface, 'up'],
+                        require_success=False)
+            except Exception:
+                pass
 
 
 def _detect_fdcanusb_serial_linux(ifname: str) -> typing.Optional[str]:
