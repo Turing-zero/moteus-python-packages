@@ -455,6 +455,41 @@ class ControllerAsyncTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertIsNone(controller._trajectory)
 
+    async def test_extreme_calibration_never_sends_stop(self):
+        for stage in ("positive", "settle", "negative", "return_settle"):
+            with self.subTest(stage=stage):
+                controller = fake_controller()
+                controller.start_extreme_calibration()
+                controller._reset_extreme_stage(stage, time.monotonic())
+                calls = []
+
+                async def cycle(targets, safety, **kwargs):
+                    calls.append((targets, kwargs))
+                    return {
+                        motor_id: motor.values.copy()
+                        for motor_id, motor in controller.motors.items()
+                    }
+
+                controller.backend.cycle = cycle
+                controller._running = True
+                task = asyncio.create_task(controller.run())
+                try:
+                    for _ in range(100):
+                        if calls:
+                            break
+                        await asyncio.sleep(0.001)
+                    self.assertTrue(calls)
+                finally:
+                    controller._running = False
+                    await task
+                for targets, kwargs in calls:
+                    self.assertFalse(kwargs["command_stop"])
+                    self.assertTrue(kwargs["velocity_only"])
+                    self.assertIsNone(targets)
+                    if stage in ("settle", "return_settle"):
+                        self.assertEqual(
+                            set(kwargs["velocities_rev_s"].values()), {0.0})
+
     async def test_velocity_only_calibration_command(self):
         from backends import SimulatedBackend
         config = controlled_config()

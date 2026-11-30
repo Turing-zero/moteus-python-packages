@@ -25,6 +25,7 @@ from trajectory import SynchronizedTrajectory, WaypointTrajectory
 
 log = logging.getLogger("parallel_delta_control")
 _NON_FATAL_CONTROLLER_FAULTS = {102}  # commanded max-torque limiting, not a trip
+_EXTREME_VELOCITY_STAGES = {"positive", "negative", "settle", "return_settle"}
 
 
 class ControlError(RuntimeError):
@@ -214,11 +215,10 @@ class MechanismController:
                         self._sim_auto_calibrated = False
                     self._invalidate_calibration("后端已重新连接，必须重新直立标定")
                 process = self._extreme_calibration
-                command_stop = ((not self.enabled and process is None) or
-                                (process is not None and process.stage in ("settle", "return_settle")))
+                command_stop = not self.enabled and process is None
                 velocity_only = (process is not None and
-                                 process.stage in ("positive", "negative"))
-                if process is not None and process.stage in ("positive", "negative"):
+                                 process.stage in _EXTREME_VELOCITY_STAGES)
+                if velocity_only:
                     targets, velocities = self._extreme_drive_commands()
                 elif self.enabled and self._velocity_command is not None:
                     targets = {motor_id: float(self._velocity_command.position_rev[index])
@@ -494,7 +494,11 @@ class MechanismController:
 
     def _extreme_drive_commands(self) -> tuple[None, dict[int, float]]:
         process = self._extreme_calibration
-        assert process is not None and process.stage in ("positive", "negative")
+        assert process is not None and process.stage in _EXTREME_VELOCITY_STAGES
+        if process.stage in ("settle", "return_settle"):
+            # Stay enabled while the mechanism settles; never reset the servo
+            # to STOPPED between the two mechanical extremes.
+            return None, {motor_id: 0.0 for motor_id in self.ids}
         sign = 1.0 if process.stage == "positive" else -1.0
         calibration = self.config.calibration
         velocities: dict[int, float] = {}
@@ -537,7 +541,7 @@ class MechanismController:
             if now - process.stage_started >= calibration.settle_s:
                 if process.stage == "settle":
                     self._reset_extreme_stage("negative", now)
-                    self.message = "极限标定：STOPPED 复位完成，三轴开始反转"
+                    self.message = "极限标定：零速保持完成，三轴开始反转"
                 else:
                     assert process.positive_rev is not None and process.negative_rev is not None
                     self._accept_extreme_midpoint(
@@ -600,12 +604,12 @@ class MechanismController:
             process.positive_rev = extreme
             log.info("正转极限平均位置 rev=%s", extreme.tolist())
             self._reset_extreme_stage("settle", now)
-            self.message = "极限标定：正转极限已记录，短暂 STOPPED 复位后反转"
+            self.message = "极限标定：正转极限已记录，零速保持后反转，期间不执行 STOP"
             return
         assert process.positive_rev is not None
         process.negative_rev = extreme
         self._reset_extreme_stage("return_settle", now)
-        self.message = "极限标定：反转极限已记录，STOPPED 复位后归零"
+        self.message = "极限标定：反转极限已记录，零速保持后归零，期间不执行 STOP"
 
     def _accept_extreme_midpoint(self, positive: np.ndarray,
                                  negative: np.ndarray, now: float) -> None:

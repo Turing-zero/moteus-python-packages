@@ -120,7 +120,7 @@
         { name: "stall_velocity_rev_s", label: "堵转速度阈值", unit: "rev/s", min: 0.000001 },
         { name: "stall_position_tol_deg", label: "稳定位置漂移阈值", unit: "deg", min: 0.000001 },
         { name: "stable_s", label: "稳定采样时长", unit: "s", min: 0.000001 },
-        { name: "settle_s", label: "STOPPED 复位时长", unit: "s", min: 0.000001 },
+        { name: "settle_s", label: "极限间零速保持时长", unit: "s", min: 0.000001 },
         { name: "stage_timeout_s", label: "单阶段超时", unit: "s", min: 0.000001 },
         { name: "min_span_rev", label: "最小有效行程", unit: "rev", min: 0.000001 },
         { name: "max_span_imbalance", label: "三轴行程最大相对差异", min: 0.000001, max: 1 },
