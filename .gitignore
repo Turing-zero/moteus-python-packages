@@ -8,3 +8,9 @@ logs/
 
 .graphflow-cache/
 graphflow-out/
+# local artifacts
+.venv/
+dist/
+*.tar.gz
+enc1_trend_*.csv
+enc1_trend_*.png
