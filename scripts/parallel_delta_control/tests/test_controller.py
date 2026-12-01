@@ -107,13 +107,16 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(controller.calibrated)
         self.assertEqual(controller.snapshot()["state"], "link_lost")
 
-    def test_feedback_jump_invalidates_zero_but_keeps_hold(self):
+    def test_feedback_jump_keeps_zero_and_hold(self):
         controller = fake_controller()
         controller.calibrate()
+        zero = controller.zero_rev.copy()
         controller._previous_feedback_time = time.monotonic() - 0.125
         feed(controller, [20.0, -3.5, 0.75], mode=Mode.POSITION)
-        self.assertFalse(controller.calibrated)
+        self.assertTrue(controller.calibrated)
+        np.testing.assert_allclose(controller.zero_rev, zero)
         self.assertTrue(controller.enabled)
+        self.assertFalse(controller._stop_commanded)
         self.assertIsNone(controller.fault)
         self.assertIn("电机 1", controller.message)
         self.assertIn("反馈间隔", controller.message)
@@ -122,6 +125,87 @@ class ControllerTests(unittest.TestCase):
         self.assertAlmostEqual(diagnostic["step_deg"], 3510.0, places=6)
         self.assertEqual(diagnostic["threshold_deg"], 30.0)
         self.assertGreaterEqual(diagnostic["elapsed_ms"], 120.0)
+
+    def test_recover_reenables_and_returns_to_retained_zero(self):
+        controller = fake_controller()
+        controller.config.safety.max_feedback_step_deg = 5000.0
+        controller.calibrate()
+        zero = controller.zero_rev.copy()
+        controller.command_motors([16, 32, -16])
+        feed(controller, [controller.motors[i].raw_target_rev for i in controller.ids],
+             mode=Mode.POSITION)
+        controller.stop()
+        self.assertTrue(controller._stop_commanded)
+        controller.recover()
+        self.assertTrue(controller.enabled)
+        self.assertFalse(controller._stop_commanded)
+        self.assertIsNone(controller.fault)
+        np.testing.assert_allclose(controller.zero_rev, zero)
+        np.testing.assert_allclose(
+            [controller.motors[i].raw_target_rev for i in controller.ids], zero)
+        np.testing.assert_allclose(controller.target_result.motor_deg, np.zeros(3))
+        self.assertIsNotNone(controller._trajectory)
+
+    def test_motor_target_outside_limit_only_allows_inward_recovery(self):
+        controller = fake_controller()
+        controller.config.safety.max_feedback_step_deg = 5000.0
+        controller.calibrate()
+        controller.config.safety.motor_min_deg = (-1.0, -1.0, -1.0)
+        controller.config.safety.motor_max_deg = (1.0, 1.0, 1.0)
+        raw = controller.zero_rev + np.array([2.0 / 360.0, 0.0, 0.0])
+        feed(controller, raw, mode=Mode.POSITION)
+        self.assertAlmostEqual(controller.actual_result.motor_deg[0], 2.0)
+        with self.assertRaises(ControlError):
+            controller.command_motors([3.0, 0.0, 0.0])
+        result = controller.command_motors([0.5, 0.0, 0.0])
+        self.assertAlmostEqual(result.motor_deg[0], 0.5)
+
+    def test_rpy_target_outside_limit_only_allows_inward_recovery(self):
+        controller = fake_controller()
+        controller.config.safety.max_feedback_step_deg = 5000.0
+        controller.calibrate()
+        overshoot = inverse_from_rpy(
+            controller.config, [0, 0, 61.0], enforce_limits=False)
+        raw = motor_deg_to_raw_rev(
+            overshoot.motor_deg, controller.zero_rev, controller.directions)
+        feed(controller, raw, mode=Mode.POSITION)
+        self.assertAlmostEqual(controller.actual_result.rpy_deg[2], 61.0, places=5)
+        with self.assertRaises(KinematicsError):
+            controller.command_rpy([0, 0, 62.0])
+        result = controller.command_rpy([0, 0, 60.5])
+        self.assertAlmostEqual(result.rpy_deg[2], 60.5, places=5)
+
+    def test_velocity_beyond_soft_limit_retains_inward_motion(self):
+        controller = fake_controller()
+        controller.config.safety.max_feedback_step_deg = 5000.0
+        controller.calibrate()
+        controller.config.safety.motor_min_deg = (-1.0, -1.0, -1.0)
+        controller.config.safety.motor_max_deg = (1.0, 1.0, 1.0)
+        raw = controller.zero_rev + np.array([2.0 / 360.0, 0.0, 0.0])
+        feed(controller, raw, mode=Mode.POSITION)
+        controller.set_motor_velocity([-0.2, 0.0, 0.0])
+        controller._velocity_command.last_time_s -= 0.01
+        velocities = controller._current_velocities()
+        self.assertLess(velocities[controller.ids[0]], 0.0)
+        self.assertFalse(controller._velocity_command.follow_limited)
+        controller.set_motor_velocity([0.2, 0.0, 0.0])
+        velocities = controller._current_velocities()
+        np.testing.assert_allclose(list(velocities.values()), np.zeros(3))
+
+        controller = fake_controller()
+        controller.config.safety.max_feedback_step_deg = 5000.0
+        controller.calibrate()
+        overshoot = inverse_from_rpy(
+            controller.config, [0, 0, 61.0], enforce_limits=False)
+        raw = motor_deg_to_raw_rev(
+            overshoot.motor_deg, controller.zero_rev, controller.directions)
+        feed(controller, raw, mode=Mode.POSITION)
+        controller.set_rpy_velocity([0.0, 0.0, 10.0])
+        velocities = controller._current_velocities()
+        np.testing.assert_allclose(list(velocities.values()), np.zeros(3))
+        controller.set_rpy_velocity([0.0, 0.0, -10.0])
+        velocities = controller._current_velocities()
+        self.assertGreater(np.max(np.abs(list(velocities.values()))), 0.0)
 
     def test_fault_102_is_global_warning(self):
         controller = fake_controller()
@@ -383,6 +467,7 @@ class ControllerTests(unittest.TestCase):
             controller.start_extreme_calibration()
             extreme_sample(controller, [10.25, -3.5, 0.75], "positive", current=7.0)
             self.assertIn("电流", controller.fault)
+            self.assertTrue(controller._stop_commanded)
             self.assertIsNone(controller._extreme_calibration)
 
         controller = fake_controller()
@@ -392,6 +477,7 @@ class ControllerTests(unittest.TestCase):
             clock[0] += 31.0
             extreme_sample(controller, [10.25, -3.5, 0.75], "positive")
             self.assertIn("超时", controller.fault)
+            self.assertFalse(controller._stop_commanded)
 
         controller = fake_controller()
         controller.start_extreme_calibration()
@@ -493,6 +579,33 @@ class ControllerAsyncTests(unittest.IsolatedAsyncioTestCase):
                     if stage in ("settle", "return_settle"):
                         self.assertEqual(
                             set(kwargs["velocities_rev_s"].values()), {0.0})
+
+    async def test_link_loss_does_not_command_stop(self):
+        controller = fake_controller()
+        controller.calibrate()
+        controller._enter_link_loss("测试断链")
+        calls = []
+
+        async def cycle(targets, safety, **kwargs):
+            calls.append(kwargs)
+            return {
+                motor_id: motor.values.copy()
+                for motor_id, motor in controller.motors.items()
+            }
+
+        controller.backend.cycle = cycle
+        controller._running = True
+        task = asyncio.create_task(controller.run())
+        try:
+            for _ in range(100):
+                if calls:
+                    break
+                await asyncio.sleep(0.001)
+            self.assertTrue(calls)
+        finally:
+            controller._running = False
+            await task
+        self.assertFalse(calls[0]["command_stop"])
 
     async def test_velocity_only_calibration_command(self):
         from backends import SimulatedBackend

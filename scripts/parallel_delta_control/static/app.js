@@ -83,7 +83,7 @@
         { name: "roll_limit_deg", label: "Roll 限位", unit: "±deg", min: 0.000001 },
         { name: "pitch_limit_deg", label: "Pitch 限位", unit: "±deg", min: 0.000001 },
         { name: "yaw_limit_deg", label: "Yaw 限位", unit: "±deg", min: 0.000001 },
-        { name: "feedback_rpy_margin_deg", label: "反馈 RPY 边界容差", unit: "deg", min: 0, hint: "仅用于实际反馈超调；目标指令仍严格限位" },
+        { name: "feedback_rpy_margin_deg", label: "反馈 RPY 边界容差（兼容参数）", unit: "deg", min: 0, hint: "实际反馈已允许超限解算；超限目标仅允许向限位内恢复" },
         { name: "motor_min_deg", label: "电机软限位下限", type: "triple", unit: "deg", labels: ["电机 1", "电机 2", "电机 3"] },
         { name: "motor_max_deg", label: "电机软限位上限", type: "triple", unit: "deg", labels: ["电机 1", "电机 2", "电机 3"] },
         { name: "max_move_deg", label: "单次最大位移 max_move", unit: "deg", min: 0.000001 },
@@ -404,6 +404,9 @@
     $("calibrateButton").disabled = !hasState || latestState.state === "calibrating" || actionPending.has("calibrate");
     $("extremeCalibrateButton").disabled = !hasState || latestState.enabled === true || latestState.state === "calibrating" || actionPending.has("extreme-calibrate");
     $("holdButton").disabled = !hasState || actionPending.has("hold");
+    $("recoverButton").disabled = (!hasState || latestState.calibrated !== true ||
+      latestState.state === "calibrating" || latestState.state === "link_lost" ||
+      actionPending.has("recover"));
     $("clearButton").disabled = !hasState || actionPending.has("clear");
     $("stopButton").disabled = false;
     const reason = !hasState ? "等待状态" : latestState.enabled !== true ? "未使能" : latestState.calibrated !== true ? "未标定" : !allowed ? "存在故障" : "";
@@ -1321,6 +1324,8 @@
       "极限标定会让三个电机同时低速正转、反转到机械堵转，再计算中点并归零。\n\n即使限速限流，堵转仍可能过热或损坏机构。请确认：\n• 机械极限和堵转扭矩已经评估；\n• 固件电流限值与标定参数正确；\n• 周围无人、无障碍，机械支撑和独立硬件急停可用；\n• 出现异常会立即使用 Stop 或硬件急停。\n\n确定开始极限标定吗？"
     ));
     $("holdButton").addEventListener("click", () => runAction("hold", "/api/hold", "保持指令已发送"));
+    $("recoverButton").addEventListener("click", () => runAction(
+      "recover", "/api/recover", "恢复使能并回零指令已发送"));
     $("clearButton").addEventListener("click", () => runAction("clear", "/api/clear", "故障清除指令已发送"));
     $("clearErrorsButton").addEventListener("click", clearErrors);
     $("refreshButton").addEventListener("click", refreshState);

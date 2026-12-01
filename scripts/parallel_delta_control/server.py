@@ -66,6 +66,11 @@ def create_app(controller: MechanismController, config_path: str | Path) -> Fast
         controller.hold()
         return controller.snapshot()
 
+    @app.post("/api/recover")
+    async def recover() -> dict[str, Any]:
+        controller.recover()
+        return controller.snapshot()
+
     @app.post("/api/stop")
     async def stop() -> dict[str, Any]:
         controller.stop()

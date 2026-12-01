@@ -153,6 +153,9 @@ class MechanismController:
         self._sim_auto_calibrated = False
         self.calibrated = False
         self.enabled = False
+        # Motion inhibition and a real STOP command are deliberately separate:
+        # link/software recovery must not actively de-energise the mechanism.
+        self._stop_commanded = True
         self.fault: str | None = None
         self.message = "模拟器等待启动" if backend.simulation else "实物已失能，请人工直立后标定"
         self.zero_rev = np.zeros(3)
@@ -243,7 +246,7 @@ class MechanismController:
                     if self._link_loss is None:
                         self._invalidate_calibration("后端已重新连接，必须重新直立标定")
                 process = self._extreme_calibration
-                command_stop = not self.enabled and process is None
+                command_stop = self._stop_commanded and process is None
                 velocity_only = (process is not None and
                                  process.stage in _EXTREME_VELOCITY_STAGES)
                 if velocity_only:
@@ -282,16 +285,15 @@ class MechanismController:
                 self._timeouts += 1
                 log.warning("控制/通信周期异常（%s）：%s", phase, exc)
                 communication = phase in ("open", "cycle") or isinstance(exc, BackendError)
-                if communication and (self._link_loss is not None or (
-                        self.calibrated and self._extreme_calibration is None)):
-                    # A dropped CAN frame or bus-off is not evidence that the
-                    # zero is wrong; stop now and verify it on reconnection.
-                    self._enter_link_loss(f"通信异常：{exc}")
+                if self._link_loss is not None or (
+                        self.calibrated and self._extreme_calibration is None):
+                    # A software/communication error is not evidence that the
+                    # zero is wrong.  Do not send STOP; verify on reconnection.
+                    reason = "通信异常" if communication else "控制周期软件异常"
+                    self._enter_link_loss(f"{reason}：{exc}")
                 else:
-                    self.enabled = False
-                    self._trajectory = None
-                    self._clear_and_hold = False
-                    self._invalidate_calibration(f"通信/控制异常：{exc}")
+                    self._invalidate_calibration(
+                        f"通信/控制异常：{exc}", stop_outputs=False)
                 for motor in self.motors.values():
                     motor.online = False
                     motor.raw_target_rev = None
@@ -311,7 +313,7 @@ class MechanismController:
             values = results[motor_id]
             position = float(values.get(Register.POSITION, math.nan))
             if not math.isfinite(position):
-                self._trip(f"电机 {motor_id} 返回无效位置")
+                self._enter_link_loss(f"电机 {motor_id} 返回无效位置")
                 continue
             motor.values = values
             motor.last_update = now
@@ -323,11 +325,21 @@ class MechanismController:
                 log.warning("电机 %d 处于最大扭矩限幅（fault=102，非致命）", motor_id)
             motor.reported_fault = fault
             if (fault and fault not in _NON_FATAL_CONTROLLER_FAULTS) or \
-                    ((self.enabled or self._extreme_calibration is not None)
-                     and mode in (Mode.FAULT, Mode.TIMEOUT)):
-                self._trip(f"电机 {motor_id} 控制器故障/超时："
+                    mode == Mode.FAULT:
+                self._trip(f"电机 {motor_id} 控制器硬件故障："
                            f"{feedback_mode_name(values)} "
                            f"fault={fault_description(motor.controller_fault)}")
+            elif ((self.enabled or self._extreme_calibration is not None) and
+                  mode == Mode.TIMEOUT):
+                # The firmware watchdog may already have timed out, but a new
+                # limited position command can recover it; never latch a
+                # software timeout as a hardware fault or echo a STOP command.
+                if self._extreme_calibration is not None:
+                    self._fail_extreme_calibration(
+                        f"电机 {motor_id} 控制器看门狗超时")
+                elif self.calibrated:
+                    self._warn_hold(
+                        f"电机 {motor_id} 控制器看门狗超时；在当前位置重新保持")
         if not self._all_fresh():
             if self.calibrated and (self.enabled or self._link_loss is not None):
                 self._enter_link_loss("三电机反馈不完整，协调运动已停止")
@@ -372,18 +384,23 @@ class MechanismController:
                 log.warning("%s；raw_rev=%s；delta_deg=%s；loop_hz=%.1f；cycle_ms=%.1f",
                             message, np.round(raw, 9).tolist(),
                             np.round(deltas, 6).tolist(), self._loop_hz, self._cycle_ms)
-                self._invalidate_calibration(message)
-                self._warn_hold(message)
+                # A feedback jump is not a hardware fault.  Keep the software
+                # zero, hold at the newly measured raw position and restart FK
+                # branch tracking instead of de-energising or losing recovery.
+                self.actual_result = None
+                self._previous_actual_motor = None
+                self._previous_feedback_time = None
+                self._warn_hold(message + "；零位保留，在当前位置重新求解并保持")
                 return
         initial_R = np.eye(3) if self.actual_result is None else self.actual_result.rotation
         initial_motor = np.zeros(3) if previous is None else previous
         try:
-            feedback_margin = (self.config.safety.feedback_rpy_margin_deg +
-                               self._path_rpy_allowance)
+            # Feedback must remain valid just outside a soft limit so an
+            # inward command can recover.  Directional limits belong to target
+            # validation, not to measurement of the actual mechanism.
             result = forward_kinematics(
                 self.config, motor_deg, initial_motor, initial_R,
-                rpy_margin_deg=feedback_margin,
-                enforce_limits=self._extreme_calibration is None)
+                enforce_limits=False)
         except KinematicsError as exc:
             self._warn_hold(f"反馈正解失败：{exc}")
             return
@@ -427,6 +444,7 @@ class MechanismController:
             "motor", values, position_rev=position_rev, last_time_s=last_time,
             moving=bool(np.any(np.abs(values) > 0)))
         self.enabled = True
+        self._stop_commanded = False
         self.message = "电机速度控制中；归零即停速，软限位处自动停速"
 
     def set_rpy_velocity(self, rpy_deg_s: Iterable[float]) -> None:
@@ -447,6 +465,7 @@ class MechanismController:
             "rpy", values, position_rev=position_rev, last_time_s=last_time,
             moving=bool(np.any(np.abs(values) > 0)))
         self.enabled = True
+        self._stop_commanded = False
         self.message = "RPY 速度控制中；归零即停速，角度限位处自动停速"
 
     def _current_velocities(self) -> dict[int, float]:
@@ -513,18 +532,21 @@ class MechanismController:
         actual = self._raw_positions()
         follow = self.config.safety.velocity_follow_error_deg / 360.0
         bounded = np.clip(integrated, actual - follow, actual + follow)
+        follow_limited = np.abs(bounded - integrated) > 1e-12
         # Keep the integrated position target itself inside the motor limits.
+        # Soft-limit clipping is separate from follow-error clipping: when the
+        # measured position is just outside a limit, an inward velocity must
+        # retain its feed-forward instead of being mistaken for a stalled axis.
         lower = self.zero_rev + self.directions * np.asarray(
             self.config.safety.motor_min_deg) / 360.0
         upper = self.zero_rev + self.directions * np.asarray(
             self.config.safety.motor_max_deg) / 360.0
         bounded = np.clip(bounded, np.minimum(lower, upper), np.maximum(lower, upper))
-        limited = np.abs(bounded - integrated) > 1e-12
         command.position_rev = bounded
-        command.follow_limited = bool(np.any(limited))
+        command.follow_limited = bool(np.any(follow_limited))
         if command.follow_limited:
             # No velocity feed-forward pushing an axis that cannot follow.
-            raw = np.where(limited, 0.0, raw)
+            raw = np.where(follow_limited, 0.0, raw)
             command.moving = bool(np.any(np.abs(raw) > 1e-12))
             self.message = "速度目标领先反馈已达跟随误差上限，可能受阻；该轴暂停前进"
         return {motor_id: float(value) for motor_id, value in zip(self.ids, raw)}
@@ -583,12 +605,15 @@ class MechanismController:
             velocities[motor_id] = directed_sign * calibration.velocity_rev_s
         return None, velocities
 
-    def _fail_extreme_calibration(self, reason: str) -> None:
+    def _fail_extreme_calibration(self, reason: str, *, hardware: bool = False) -> None:
         message = f"极限标定失败：{reason}"
         log.error(message)
         self._extreme_calibration = None
-        self._invalidate_calibration(message)
-        self._trip(message)
+        self._invalidate_calibration(message, stop_outputs=hardware)
+        self.fault = message
+        self.enabled = False
+        self._trajectory = None
+        self._clear_and_hold = False
 
     def _service_extreme_calibration(self, now: float) -> None:
         process = self._extreme_calibration
@@ -611,7 +636,8 @@ class MechanismController:
                 return
             if abs(current) > calibration.max_q_current_a:
                 self._fail_extreme_calibration(
-                    f"电机 {motor_id} Q 轴电流 {current:+.3f} A 超过标定限值")
+                    f"电机 {motor_id} Q 轴电流 {current:+.3f} A 超过标定限值",
+                    hardware=True)
                 return
         if process.stage in ("settle", "return_settle"):
             if now - process.stage_started >= calibration.settle_s:
@@ -744,7 +770,7 @@ class MechanismController:
             return
         self._clear_and_hold = False
         if not self._all_fresh():
-            self._trip("清故障后反馈不完整")
+            self._enter_link_loss("清故障后反馈不完整")
             return
         if any((motor.controller_fault and
                 motor.controller_fault not in _NON_FATAL_CONTROLLER_FAULTS) or
@@ -755,6 +781,7 @@ class MechanismController:
         if self.calibrated:
             self._capture_hold_targets()
             self.enabled = True
+            self._stop_commanded = False
             self.message = "故障已清除，在当前位置保持"
 
     def _enter_link_loss(self, reason: str) -> None:
@@ -836,7 +863,8 @@ class MechanismController:
         if problems:
             log.warning("通信恢复但零位校验失败：%s", "；".join(problems))
             self._invalidate_calibration(
-                "通信恢复但零位校验失败，必须重新标定：" + "；".join(problems))
+                "通信恢复但零位校验失败，必须重新标定：" + "；".join(problems),
+                stop_outputs=False)
             return
         assert result is not None
         self._link_recoveries += 1
@@ -849,16 +877,18 @@ class MechanismController:
         if loss.was_enabled and self.fault is None:
             self._capture_hold_targets()
             self.enabled = True
+            self._stop_commanded = False
             self.message = prefix + "，在当前位置保持"
         else:
             self.message = prefix + "，保持失能"
 
-    def _invalidate_calibration(self, message: str) -> None:
+    def _invalidate_calibration(self, message: str, *, stop_outputs: bool = True) -> None:
         self._link_loss = None
         self._velocity_command = None
         self._extreme_calibration = None
         self.calibrated = False
         self.enabled = False
+        self._stop_commanded = stop_outputs
         self._trajectory = None
         self.actual_result = None
         self._previous_actual_motor = None
@@ -877,12 +907,15 @@ class MechanismController:
         self._velocity_command = None
         self._capture_hold_targets()
         self.enabled = True
+        self._stop_commanded = False
 
     def _trip(self, message: str) -> None:
+        """Latch a real controller/hardware fault and actively stop outputs."""
         self._extreme_calibration = None
         self.fault = message
         self.message = message
         self.enabled = False
+        self._stop_commanded = True
         self._trajectory = None
         self._clear_and_hold = False
         for motor in self.motors.values():
@@ -920,6 +953,7 @@ class MechanismController:
         for motor_id, raw in zip(self.ids, self.zero_rev):
             self.motors[motor_id].raw_target_rev = float(raw)
         self.enabled = True
+        self._stop_commanded = False
         self.message = "已捕获直立软件零位并保持当前位置；未修改控制器持久配置"
 
     def start_extreme_calibration(self) -> None:
@@ -935,6 +969,7 @@ class MechanismController:
             raise ControlError("请先在动态参数中填写真实的固件 servo.max_current_A")
         self._check_fresh_no_fault()
         self._invalidate_calibration("准备极限标定；原零位已作废")
+        self._stop_commanded = False
         self.fault = None
         self._last_extreme_calibration = None
         now = time.monotonic()
@@ -954,7 +989,44 @@ class MechanismController:
             raise ControlError("尚无有效反馈正解，无法安全保持")
         self._capture_hold_targets()
         self.enabled = True
+        self._stop_commanded = False
         self.message = "在当前位置保持"
+
+    def recover(self) -> None:
+        """Re-enable and return to the retained upright zero with normal limits."""
+        self._velocity_command = None
+        if self._extreme_calibration is not None:
+            raise ControlError("极限标定期间不能恢复回零；请先停止标定")
+        if self._link_loss is not None:
+            raise ControlError("通信恢复校验尚未完成，暂不能返回零位")
+        if not self.backend.is_open or not self._all_fresh():
+            raise ControlError("恢复回零需要三个电机在线且反馈新鲜")
+        # A latched fault may be recovered with one click only after the actual
+        # controller hardware fault has cleared.  TIMEOUT is recoverable by the
+        # new position command and is intentionally not treated as hardware.
+        for motor in self.motors.values():
+            if (motor.controller_fault and
+                    motor.controller_fault not in _NON_FATAL_CONTROLLER_FAULTS) or \
+                    motor.controller_mode == Mode.FAULT:
+                raise ControlError(f"电机 {motor.id} 硬件故障仍存在，不能恢复使能")
+        if not self.calibrated:
+            raise ControlError("零位已失效，不能自动回零；请重新直立标定")
+        self.fault = None
+        self._update_actual_pose(time.monotonic())
+        if self.actual_result is None or self._previous_actual_motor is None:
+            raise ControlError("尚无有效反馈正解，请等待反馈稳定后重试")
+        preview = forward_kinematics(
+            self.config, np.zeros(3), self._previous_actual_motor,
+            self.actual_result.rotation, enforce_limits=False)
+        trajectory = SynchronizedTrajectory.between(
+            self._raw_positions(), self.zero_rev, time.monotonic(),
+            self.config.safety.velocity_limit_rev_s,
+            self.config.safety.accel_limit_rev_s2)
+        self._commit_with_trajectory(
+            preview, trajectory, allow_large_move=True)
+        self.enabled = True
+        self._stop_commanded = False
+        self.message = "已恢复使能，正在按限速限流轨迹返回直立零位"
 
     def _capture_hold_targets(self) -> None:
         self._trajectory = None
@@ -970,6 +1042,7 @@ class MechanismController:
         self._velocity_command = None
         self._extreme_calibration = None
         self.enabled = False
+        self._stop_commanded = True
         self._trajectory = None
         self._clear_and_hold = False
         self.message = "已请求整组停止/失能；软件 stop 不替代硬件急停"
@@ -983,6 +1056,7 @@ class MechanismController:
         if not self.backend.is_open or not self._all_fresh():
             raise ControlError("清故障需要三个电机在线")
         self.enabled = False
+        self._stop_commanded = True
         self._trajectory = None
         self._clear_and_hold = True
         self._clear_deadline = time.monotonic() + 0.2
@@ -999,29 +1073,71 @@ class MechanismController:
         if self.actual_result is None or self._previous_actual_motor is None:
             raise ControlError("尚无有效反馈正解")
 
-    def _check_motor_limits(self, motor_deg: np.ndarray) -> None:
-        safety = self.config.safety
-        if np.any(motor_deg < np.asarray(safety.motor_min_deg) - 1e-9) or \
-                np.any(motor_deg > np.asarray(safety.motor_max_deg) + 1e-9):
-            raise ControlError(
-                f"电机目标 {np.round(motor_deg, 6).tolist()}° 超出软件限位")
-        assert self._previous_actual_motor is not None
-        distance = float(np.max(np.abs(motor_deg - self._previous_actual_motor)))
-        if distance > safety.max_move_deg + 1e-9:
-            raise ControlError(
-                f"单次目标变化 {distance:.3f}° 超过 max_move={safety.max_move_deg}°")
+    @staticmethod
+    def _directional_limit_status(current: np.ndarray, target: np.ndarray,
+                                  minimum: np.ndarray, maximum: np.ndarray,
+                                  ) -> tuple[np.ndarray, np.ndarray]:
+        """Allow in-range targets and strictly inward recovery from overshoot."""
+        tolerance = 1e-9
+        below = current < minimum - tolerance
+        above = current > maximum + tolerance
+        target_inside = ((target >= minimum - tolerance) &
+                         (target <= maximum + tolerance))
+        inward_from_below = (below & (target > current + tolerance) &
+                             (target <= maximum + tolerance))
+        inward_from_above = (above & (target < current - tolerance) &
+                             (target >= minimum - tolerance))
+        recovering = inward_from_below | inward_from_above
+        return target_inside | recovering, recovering
 
-    def _validate_waypoint_path(self, trajectory: WaypointTrajectory) -> None:
+    def _check_motor_limits(self, motor_deg: np.ndarray, *,
+                            allow_large_move: bool = False) -> bool:
+        safety = self.config.safety
+        assert self._previous_actual_motor is not None
+        allowed, recovering = self._directional_limit_status(
+            self._previous_actual_motor, np.asarray(motor_deg, dtype=float),
+            np.asarray(safety.motor_min_deg), np.asarray(safety.motor_max_deg))
+        if not np.all(allowed):
+            raise ControlError(
+                f"电机目标 {np.round(motor_deg, 6).tolist()}° 超出软件限位；"
+                "当前超限轴仅允许向限位内运动")
+        distance = np.abs(motor_deg - self._previous_actual_motor)
+        if (not allow_large_move and not np.any(recovering) and
+                float(np.max(distance)) > safety.max_move_deg + 1e-9):
+            raise ControlError(
+                f"单次目标变化 {float(np.max(distance)):.3f}° "
+                f"超过 max_move={safety.max_move_deg}°")
+        return bool(np.any(recovering))
+
+    def _check_rpy_limits(self, rpy_deg: np.ndarray) -> bool:
+        assert self.actual_result is not None
+        limits = np.array([
+            self.config.safety.roll_limit_deg,
+            self.config.safety.pitch_limit_deg,
+            self.config.safety.yaw_limit_deg])
+        allowed, recovering = self._directional_limit_status(
+            self.actual_result.rpy_deg, np.asarray(rpy_deg, dtype=float),
+            -limits, limits)
+        if not np.all(allowed):
+            raise KinematicsError(
+                f"RPY {np.round(rpy_deg, 6).tolist()}° 超出允许范围；"
+                "当前超限轴仅允许向限位内运动")
+        return bool(np.any(recovering))
+
+    def _validate_waypoint_path(self, trajectory: WaypointTrajectory, *,
+                                allow_recovery: bool = False) -> None:
         assert self._previous_actual_motor is not None and self.actual_result is not None
         self._validate_waypoint_path_data(
             self.config, trajectory, self.zero_rev, self.directions,
-            self._previous_actual_motor, self.actual_result.rotation)
+            self._previous_actual_motor, self.actual_result.rotation,
+            allow_recovery=allow_recovery)
 
     @staticmethod
     def _validate_waypoint_path_data(config: AppConfig, trajectory: WaypointTrajectory,
                                      zero_rev: np.ndarray, directions: np.ndarray,
                                      start_motor: np.ndarray,
-                                     start_rotation: np.ndarray) -> None:
+                                     start_rotation: np.ndarray,
+                                     allow_recovery: bool = False) -> None:
         """Validate the actual spline using only immutable planning inputs."""
         previous_motor = start_motor.copy()
         previous_rotation = start_rotation.copy()
@@ -1031,21 +1147,29 @@ class MechanismController:
         for alpha in np.linspace(0.0, 1.0, 21)[1:]:
             raw = trajectory.sample(started + trajectory.duration_s * alpha)[0]
             motor = raw_rev_to_motor_deg(raw, zero_rev, directions)
-            if np.any(motor < minimum) or np.any(motor > maximum):
-                raise ControlError("连续样条绕行路径超出电机软限位")
+            allowed, _ = MechanismController._directional_limit_status(
+                previous_motor, motor, minimum, maximum)
+            if not np.all(allowed):
+                raise ControlError("连续样条绕行路径超出电机软限位或继续向限位外运动")
             try:
                 result = forward_kinematics(
-                    config, motor, previous_motor, previous_rotation)
+                    config, motor, previous_motor, previous_rotation,
+                    enforce_limits=not allow_recovery)
             except KinematicsError as exc:
                 raise ControlError(f"连续样条路径校验失败：{exc}") from exc
             previous_motor = motor
             previous_rotation = result.rotation
 
     def _commit_with_trajectory(self, preview: ForwardResult,
-                                trajectory: SynchronizedTrajectory | WaypointTrajectory) -> None:
+                                trajectory: SynchronizedTrajectory | WaypointTrajectory,
+                                *, allow_large_move: bool = False) -> None:
         """Commit only after all planning and validation has completed."""
         motor_deg = np.asarray(preview.motor_deg)
-        self._check_motor_limits(motor_deg)
+        motor_recovery = self._check_motor_limits(
+            motor_deg, allow_large_move=True)
+        rpy_recovery = self._check_rpy_limits(preview.rpy_deg)
+        if not allow_large_move and not motor_recovery and not rpy_recovery:
+            self._check_motor_limits(motor_deg)
         raw_targets = motor_deg_to_raw_rev(motor_deg, self.zero_rev, self.directions)
         command_limits = np.array([
             self.config.safety.roll_limit_deg, self.config.safety.pitch_limit_deg,
@@ -1089,10 +1213,10 @@ class MechanismController:
         self._check_ready()
         assert self.actual_result is not None
         requested = np.asarray(list(motor_deg), dtype=float).reshape(3)
-        self._check_motor_limits(requested)
+        self._check_motor_limits(requested, allow_large_move=True)
         preview = forward_kinematics(
             self.config, requested, self._previous_actual_motor,
-            self.actual_result.rotation)
+            self.actual_result.rotation, enforce_limits=False)
         self._commit(preview, duration_s)
         return preview
 
@@ -1100,6 +1224,8 @@ class MechanismController:
                       duration_s: float | None = None) -> InverseCommandPlan:
         """Pure planning work; safe to run in asyncio.to_thread()."""
         assert self.actual_result is not None and self._previous_actual_motor is not None
+        requested = np.asarray(list(rpy_deg), dtype=float).reshape(3)
+        recovery = self._check_rpy_limits(requested)
         config = self.config
         zero = self.zero_rev.copy()
         directions = self.directions.copy()
@@ -1107,8 +1233,11 @@ class MechanismController:
         start_rotation = self.actual_result.rotation.copy()
         raw_start = self._raw_positions()
         try:
-            inverse = inverse_from_rpy(config, rpy_deg, start_motor)
-            preview = verify_inverse(config, inverse, start_motor, start_rotation)
+            inverse = inverse_from_rpy(
+                config, requested, start_motor, enforce_limits=not recovery)
+            preview = verify_inverse(
+                config, inverse, start_motor, start_rotation,
+                enforce_limits=not recovery)
             raw_target = motor_deg_to_raw_rev(preview.motor_deg, zero, directions)
             trajectory = SynchronizedTrajectory.between(
                 raw_start, raw_target, time.monotonic(),
@@ -1119,9 +1248,11 @@ class MechanismController:
             log.warning("直接 FK 路径未通过（%s），改用直立点绕行", direct_error)
             home_inverse = inverse_from_rpy(config, [0, 0, 0], start_motor)
             first = verify_inverse(config, home_inverse, start_motor, start_rotation)
-            second_inverse = inverse_from_rpy(config, rpy_deg, first.motor_deg)
+            second_inverse = inverse_from_rpy(
+                config, requested, first.motor_deg, enforce_limits=not recovery)
             preview = verify_inverse(
-                config, second_inverse, first.motor_deg, first.rotation)
+                config, second_inverse, first.motor_deg, first.rotation,
+                enforce_limits=not recovery)
             raw_waypoints = [raw_start]
             for segment in (first, preview):
                 raw_waypoints.append(motor_deg_to_raw_rev(
@@ -1132,7 +1263,8 @@ class MechanismController:
                 config.safety.accel_limit_rev_s2,
                 duration_s=duration_s)
             self._validate_waypoint_path_data(
-                config, trajectory, zero, directions, start_motor, start_rotation)
+                config, trajectory, zero, directions, start_motor, start_rotation,
+                allow_recovery=recovery)
         return InverseCommandPlan(
             preview=preview, trajectory=trajectory, config=config,
             zero_rev=zero, start_motor=start_motor)

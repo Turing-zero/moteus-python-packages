@@ -214,11 +214,12 @@ def inverse_from_rpy(config: AppConfig, rpy_deg: Iterable[float],
 
 
 def verify_inverse(config: AppConfig, inverse: InverseResult,
-                   current_motor_deg: Iterable[float], current_rotation: np.ndarray
-                   ) -> ForwardResult:
+                   current_motor_deg: Iterable[float], current_rotation: np.ndarray,
+                   enforce_limits: bool = True) -> ForwardResult:
     """Path-continued FK verification of an IK command on the current branch."""
     result = forward_kinematics(
-        config, inverse.motor_deg, current_motor_deg, current_rotation)
+        config, inverse.motor_deg, current_motor_deg, current_rotation,
+        enforce_limits=enforce_limits)
     error = float(np.max(np.abs(result.rotation - inverse.rotation)))
     if error > 1e-7:
         raise KinematicsError(f"IK/FK 装配分支回验失败，矩阵误差 {error:.3e}")
