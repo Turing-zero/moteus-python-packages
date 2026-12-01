@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO_MOTEUS))
 from moteus.protocol import Mode, Register
 
 from _support import fake_controller, feed
-from backends import BackendError
+from backends import BackendCycleTimeout, BackendError
 
 RAW = [10.25, -3.5, 0.75]
 
@@ -201,6 +201,101 @@ class RunLoopLinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(controller.fault)
         finally:
             await controller.shutdown()
+
+    async def _run_with_cycle(self, controller, cycle, until, timeout_s=3.0):
+        backend = controller.backend
+
+        async def open_():
+            backend.is_open = True
+
+        backend.cycle = cycle
+        backend.open = open_
+        await controller.start()
+        try:
+            deadline = time.monotonic() + timeout_s
+            while not until() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            # shutdown() stops the group; capture the live state first.
+            return {"velocity_command": controller._velocity_command,
+                    "enabled": controller.enabled,
+                    "backend_open": controller.backend.is_open}
+        finally:
+            await controller.shutdown()
+
+    async def test_sporadic_lost_replies_keep_velocity_stream(self):
+        controller = calibrated_holding()
+        controller.set_rpy_velocity([0.0, 0.0, 2.0])
+        calls = {"n": 0, "ok": 0}
+        started = time.monotonic()
+
+        async def cycle(*args, **kwargs):
+            calls["n"] += 1
+            await asyncio.sleep(0.002)
+            if calls["n"] % 4 in (1, 2):  # two of every four cycles lose replies
+                raise BackendCycleTimeout("moteus 控制周期超时")
+            calls["ok"] += 1
+            ms = [100000 + int((time.monotonic() - started) * 1000) + k * 100000
+                  for k in range(3)]
+            return results_for(controller, RAW, ms)
+
+        live = await self._run_with_cycle(controller, cycle, lambda: calls["ok"] >= 10)
+        self.assertGreaterEqual(calls["ok"], 10)
+        self.assertGreater(controller._missed_cycles, 0)
+        self.assertEqual(controller._timeouts, 0)
+        self.assertIsNone(controller._link_loss)
+        self.assertEqual(controller._reconnects, 0)  # transport never closed/reopened
+        self.assertTrue(live["backend_open"])
+        self.assertIsNotNone(live["velocity_command"])
+        self.assertTrue(live["enabled"])
+        self.assertIsNone(controller.fault)
+        self.assertEqual(controller.snapshot()["backend"]["missed_cycles"],
+                         controller._missed_cycles)
+
+    async def test_sustained_lost_replies_enter_link_loss(self):
+        controller = calibrated_holding()
+        controller.config.safety.feedback_timeout_s = 0.1
+        for motor in controller.motors.values():
+            motor.last_update = time.monotonic()
+
+        async def cycle(*args, **kwargs):
+            await asyncio.sleep(0.002)
+            raise BackendCycleTimeout("moteus 控制周期超时")
+
+        live = await self._run_with_cycle(controller, cycle,
+                                          lambda: controller._link_loss is not None)
+        self.assertGreater(controller._missed_cycles, 0)
+        self.assertGreaterEqual(controller._timeouts, 1)
+        self.assertIsNotNone(controller._link_loss)
+        self.assertFalse(live["backend_open"])
+        self.assertTrue(controller.calibrated)  # link loss, not invalidation
+
+
+class MotorLimitClipTests(unittest.TestCase):
+    def test_axis_outside_motor_limit_is_not_pulled_back(self):
+        controller = fake_controller()
+        controller.calibrate()
+        # Actual motor angle (0 deg) is now above every motor's upper limit.
+        controller.config.safety.motor_min_deg = (-20.0, -20.0, -20.0)
+        controller.config.safety.motor_max_deg = (-10.0, -10.0, -10.0)
+        controller.set_rpy_velocity([0.0, 0.0, 5.0])
+        command = controller._velocity_command
+        actual = controller._raw_positions().copy()
+        command.last_time_s -= 0.05
+        velocities = np.array(list(controller._current_velocities().values()))
+        # Never yanked back towards the limit: the target stays at or beyond
+        # the measured position for every axis.
+        self.assertTrue(np.all(command.position_rev >= actual - 1e-12))
+        # Outward (positive) axes are stopped; inward ones keep moving.
+        self.assertTrue(np.all(velocities <= 1e-12))
+        self.assertTrue(command.blocked)
+        self.assertIsNone(controller.fault)
+        self.assertIn("电机软限位", controller.message)
+        # Reverse input moves inward and is not blocked by the soft limit.
+        controller.set_rpy_velocity([0.0, 0.0, -5.0])
+        controller._velocity_command.last_time_s -= 0.05
+        reverse = np.array(list(controller._current_velocities().values()))
+        self.assertTrue(np.any(np.abs(reverse) > 1e-9))
+        self.assertTrue(np.all(reverse <= 1e-12))
 
 
 if __name__ == "__main__":

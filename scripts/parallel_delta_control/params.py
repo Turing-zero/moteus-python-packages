@@ -161,12 +161,12 @@ class SafetyParams:
     velocity_limit_rev_s: float = 100.0
     accel_limit_rev_s2: float = 100.0
     maximum_torque_nm: float | None = 1.0
-    max_current_a: float = 0.8
+    max_current_a: float = 1.5
     kp_scale: float | None = 1.0
     kd_scale: float | None = 1.0
     watchdog_timeout_s: float = 0.25
     feedback_timeout_s: float = 0.5
-    cycle_timeout_s: float = 0.05
+    cycle_timeout_s: float = 0.1
     control_rate_hz: float = 100.0
     state_publish_hz: float = 20.0
     min_condition: float = 0.05
@@ -230,11 +230,25 @@ class SafetyParams:
 
 @dataclass
 class CalibrationParams:
-    """Absolute working current plus an independent, higher protection limit."""
+    """Calibration drive current plus mirrors of firmware current settings.
+
+    Firmware parameters are mirrored here only for validation and display and
+    are never sent to the controller:
+
+    * ``firmware_max_current_a`` = firmware ``servo.max_current_A`` (2 A): the
+      allowed stall current.  Hitting it only reports limit 102 (a warning).
+    * ``max_q_current_a`` = the firmware's separate hard over-current fault
+      threshold (6 A); exceeding it aborts calibration.
+    * ``motor_kv`` = the motor Kv used to convert current to torque.
+
+    The calibration drive (``drive_current_a``, default = the 2 A stall
+    current) and normal operation (``safety.max_current_a``) are limited in
+    software only via ``maximum_torque``.
+    """
 
     velocity_rev_s: float = 1.5
     accel_rev_s2: float = 3.0
-    drive_current_a: float = 0.5
+    drive_current_a: float = 2.0
     motor_kv: float | None = 127.2
     firmware_max_current_a: float | None = 2.0
     max_q_current_a: float = 6.0
@@ -246,12 +260,6 @@ class CalibrationParams:
     min_span_rev: float = 0.1
     max_span_imbalance: float = 0.1
     return_tol_deg: float = 2.0
-
-    @property
-    def current_limit_scale(self) -> float | None:
-        if self.firmware_max_current_a is None:
-            return None
-        return self.drive_current_a / self.firmware_max_current_a
 
     @property
     def drive_torque_nm(self) -> float | None:
@@ -273,9 +281,9 @@ class CalibrationParams:
             _finite("calibration.firmware_max_current_a",
                     self.firmware_max_current_a, positive=True)
             if self.firmware_max_current_a < self.drive_current_a:
-                raise ConfigError("固件电流限值不能小于标定工作电流")
+                raise ConfigError("标定电流 drive_current_a 不能大于固件 servo.max_current_A")
         if self.max_q_current_a <= self.drive_current_a:
-            raise ConfigError("标定保护电流 max_q_current_a 必须大于工作电流 drive_current_a")
+            raise ConfigError("固件过流阈值 max_q_current_a 必须大于标定电流 drive_current_a")
         _finite("calibration.max_span_imbalance", self.max_span_imbalance,
                 lo=0.000001, hi=1.0)
 
@@ -301,6 +309,9 @@ class AppConfig:
         self.transmission.validate()
         self.safety.validate()
         self.calibration.validate()
+        firmware = self.calibration.firmware_max_current_a
+        if firmware is not None and self.safety.max_current_a > firmware:
+            raise ConfigError("safety.max_current_a 不能大于固件 servo.max_current_A")
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

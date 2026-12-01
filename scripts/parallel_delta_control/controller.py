@@ -14,7 +14,7 @@ from typing import Any, Iterable
 import numpy as np
 from moteus.protocol import Mode, Register
 
-from backends import (BackendError, MoteusBackend, fault_description,
+from backends import (BackendCycleTimeout, BackendError, MoteusBackend, fault_description,
                       feedback_mode_name)
 from kinematics import (ForwardResult, KinematicsError, forward_kinematics,
                         home_result, inverse_from_rpy, motor_deg_to_raw_rev,
@@ -174,6 +174,8 @@ class MechanismController:
         self._cycle_ms = 0.0
         self._loop_hz = 0.0
         self._timeouts = 0
+        self._missed_cycles = 0
+        self._missed_streak = 0
         self._reconnects = 0
         self._last_loop: float | None = None
         self._previous_feedback_time: float | None = None
@@ -259,16 +261,16 @@ class MechanismController:
                     targets, velocities = self._motion_command()
                 else:
                     targets, velocities = None, None
-                current_limit_scale = (self._global_current_limit_scale()
-                                       if process is None else
-                                       self.config.calibration.current_limit_scale)
                 phase = "cycle"
                 results = await self.backend.cycle(
                     targets, self._cycle_safety(), command_stop=command_stop,
                     velocities_rev_s=velocities,
-                    current_limit_scale=current_limit_scale,
                     velocity_only=velocity_only)
                 phase = "logic"
+                if self._missed_streak:
+                    log.info("CAN 回复恢复：此前连续 %d 个周期无完整回复",
+                             self._missed_streak)
+                    self._missed_streak = 0
                 self._apply_results(results, time.monotonic())
                 if (self.backend.simulation and self.auto_calibrate_simulation and
                         self._extreme_calibration is None and
@@ -281,28 +283,48 @@ class MechanismController:
                     self._service_extreme_calibration(time.monotonic())
                 else:
                     self._service_clear_and_hold(time.monotonic())
-            except Exception as exc:
-                self._timeouts += 1
-                log.warning("控制/通信周期异常（%s）：%s", phase, exc)
-                communication = phase in ("open", "cycle") or isinstance(exc, BackendError)
-                if self._link_loss is not None or (
-                        self.calibrated and self._extreme_calibration is None):
-                    # A software/communication error is not evidence that the
-                    # zero is wrong.  Do not send STOP; verify on reconnection.
-                    reason = "通信异常" if communication else "控制周期软件异常"
-                    self._enter_link_loss(f"{reason}：{exc}")
+            except BackendCycleTimeout as exc:
+                if self._tolerate_missed_cycle(time.monotonic()):
+                    # Sporadic lost replies: keep the transport, the velocity
+                    # stream and the hold targets.  The previous command keeps
+                    # running under the firmware watchdog; only feedback older
+                    # than feedback_timeout_s is treated as a link loss.
+                    self._missed_cycles += 1
+                    self._missed_streak += 1
+                    if self._missed_streak == 1:
+                        log.warning("CAN 回复缺失（%s），沿用上次反馈继续", exc)
                 else:
-                    self._invalidate_calibration(
-                        f"通信/控制异常：{exc}", stop_outputs=False)
-                for motor in self.motors.values():
-                    motor.online = False
-                    motor.raw_target_rev = None
-                await self.backend.close(send_stop=False)
-                await asyncio.sleep(0.5)
+                    await self._handle_cycle_failure(phase, exc)
+            except Exception as exc:
+                await self._handle_cycle_failure(phase, exc)
             elapsed = time.perf_counter() - started
             period = 1.0 / self.config.safety.control_rate_hz
             self._cycle_ms += (elapsed * 1000.0 - self._cycle_ms) * 0.05
             await asyncio.sleep(max(0.0, period - elapsed))
+
+    def _tolerate_missed_cycle(self, now: float) -> bool:
+        """A cycle without replies is not a link loss while feedback is fresh."""
+        return (self._link_loss is None and self.backend.is_open and
+                all(self._fresh(motor, now) for motor in self.motors.values()))
+
+    async def _handle_cycle_failure(self, phase: str, exc: Exception) -> None:
+        self._timeouts += 1
+        log.warning("控制/通信周期异常（%s）：%s", phase, exc)
+        communication = phase in ("open", "cycle") or isinstance(exc, BackendError)
+        if self._link_loss is not None or (
+                self.calibrated and self._extreme_calibration is None):
+            # A software/communication error is not evidence that the
+            # zero is wrong.  Do not send STOP; verify on reconnection.
+            reason = "通信异常" if communication else "控制周期软件异常"
+            self._enter_link_loss(f"{reason}：{exc}")
+        else:
+            self._invalidate_calibration(
+                f"通信/控制异常：{exc}", stop_outputs=False)
+        for motor in self.motors.values():
+            motor.online = False
+            motor.raw_target_rev = None
+        await self.backend.close(send_stop=False)
+        await asyncio.sleep(0.5)
 
     def _apply_results(self, results: dict[int, dict[int, Any]], now: float) -> None:
         for motor_id, motor in self.motors.items():
@@ -533,15 +555,28 @@ class MechanismController:
         follow = self.config.safety.velocity_follow_error_deg / 360.0
         bounded = np.clip(integrated, actual - follow, actual + follow)
         follow_limited = np.abs(bounded - integrated) > 1e-12
-        # Keep the integrated position target itself inside the motor limits.
-        # Soft-limit clipping is separate from follow-error clipping: when the
-        # measured position is just outside a limit, an inward velocity must
-        # retain its feed-forward instead of being mistaken for a stalled axis.
+        # Keep the integrated position target inside the motor limits, but
+        # directionally: an axis already outside a limit is held where it is
+        # (never yanked back) and may only move inward.  Soft-limit clipping is
+        # separate from follow-error clipping: an inward velocity keeps its
+        # feed-forward instead of being mistaken for a stalled axis, while an
+        # outward one loses it so the axis cannot creep past the limit.
         lower = self.zero_rev + self.directions * np.asarray(
             self.config.safety.motor_min_deg) / 360.0
         upper = self.zero_rev + self.directions * np.asarray(
             self.config.safety.motor_max_deg) / 360.0
-        bounded = np.clip(bounded, np.minimum(lower, upper), np.maximum(lower, upper))
+        lo = np.minimum(np.minimum(lower, upper), actual)
+        hi = np.maximum(np.maximum(lower, upper), actual)
+        unclipped = bounded
+        bounded = np.clip(bounded, lo, hi)
+        outward = (np.abs(unclipped - bounded) > 1e-12) & (raw * (unclipped - bounded) > 0)
+        if np.any(outward):
+            raw = np.where(outward, 0.0, raw)
+            command.blocked = True
+            command.moving = bool(np.any(np.abs(raw) > 1e-12))
+            self.message = ("部分轴已到电机软限位，该轴零速，其余轴继续运动"
+                            if command.moving else
+                            "已到电机软限位，速度为零；反向输入可恢复")
         command.position_rev = bounded
         command.follow_limited = bool(np.any(follow_limited))
         if command.follow_limited:
@@ -558,12 +593,6 @@ class MechanismController:
         torque_constant = (1.5 / math.sqrt(3.0)) * (60.0 / (2.0 * math.pi)) / motor_kv
         current_torque = self.config.safety.max_current_a * torque_constant
         return current_torque if existing_nm is None else min(existing_nm, current_torque)
-
-    def _global_current_limit_scale(self) -> float | None:
-        firmware = self.config.calibration.firmware_max_current_a
-        if firmware is None or firmware <= 0:
-            return None
-        return self.config.safety.max_current_a / firmware
 
     def _cycle_safety(self):
         if self._extreme_calibration is None:
@@ -965,8 +994,6 @@ class MechanismController:
             raise ControlError("极限标定前必须先 stop；流程会主动低速驱动三轴")
         if self.config.calibration.drive_torque_nm is None:
             raise ControlError("请先在动态参数中填写真实的电机 Kv，用于电流/扭矩换算")
-        if self.config.calibration.current_limit_scale is None:
-            raise ControlError("请先在动态参数中填写真实的固件 servo.max_current_A")
         self._check_fresh_no_fault()
         self._invalidate_calibration("准备极限标定；原零位已作废")
         self._stop_commanded = False
@@ -1414,6 +1441,15 @@ class MechanismController:
                 "positive_rev": None if process is None else process.positive_rev,
             },
             "last_extreme_calibration": self._last_extreme_calibration,
+            "current_limits": {
+                # Software limit actually sent each cycle (maximum_torque).
+                # firmware_max_current_a only mirrors servo.max_current_A.
+                "source": "operation" if process is None else "calibration",
+                "current_a": (self.config.safety.max_current_a if process is None
+                              else self.config.calibration.drive_current_a),
+                "maximum_torque_nm": self._cycle_safety().maximum_torque_nm,
+                "firmware_max_current_a": self.config.calibration.firmware_max_current_a,
+            },
             "config": self.config.to_dict(),
             "motors": motors,
             "target": _pose_snapshot(self.target_result),
@@ -1438,6 +1474,7 @@ class MechanismController:
                 "loop_hz": self._loop_hz,
                 "cycle_ms": self._cycle_ms,
                 "timeouts": self._timeouts,
+                "missed_cycles": self._missed_cycles,
                 "reconnects": self._reconnects,
             },
             "link": {

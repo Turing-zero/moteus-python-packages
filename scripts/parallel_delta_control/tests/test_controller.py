@@ -347,11 +347,10 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(command.position_rev)))
         self.assertGreater(np.max(np.abs(command.position_rev - initial)), 0.0)
         self.assertGreater(np.max(np.abs(list(velocities.values()))), 0.0)
-        expected_torque = (0.8 * (1.5 / math.sqrt(3.0)) *
+        expected_torque = (1.5 * (1.5 / math.sqrt(3.0)) *
                            (60.0 / (2.0 * math.pi)) / 127.2)
         self.assertAlmostEqual(
             controller._cycle_safety().maximum_torque_nm, expected_torque, places=12)
-        self.assertEqual(controller._global_current_limit_scale(), 0.4)
         controller.stop()
 
     def test_extreme_calibration_success_and_return(self):
@@ -484,9 +483,10 @@ class ControllerTests(unittest.TestCase):
         controller.stop()
         self.assertIsNone(controller._extreme_calibration)
         self.assertFalse(controller.enabled)
+        # The firmware current is only a mirror: unknown does not block calibration.
         controller.config.calibration.firmware_max_current_a = None
-        with self.assertRaisesRegex(ControlError, "servo.max_current_A"):
-            controller.start_extreme_calibration()
+        controller.start_extreme_calibration()
+        controller.stop()
         controller.config.calibration.firmware_max_current_a = 10.0
         controller.config.calibration.motor_kv = None
         with self.assertRaisesRegex(ControlError, "Kv"):
@@ -616,7 +616,7 @@ class ControllerAsyncTests(unittest.IsolatedAsyncioTestCase):
             results = await backend.cycle(
                 None, config.safety,
                 velocities_rev_s={motor_id: 0.5 for motor_id in config.transmission.motor_ids},
-                current_limit_scale=0.1, velocity_only=True)
+                velocity_only=True)
             self.assertEqual(set(results), set(config.transmission.motor_ids))
         finally:
             await backend.close(send_stop=True)

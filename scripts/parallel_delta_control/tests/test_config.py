@@ -21,15 +21,14 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.mechanism.alpha2_deg, 60.0)
         self.assertEqual(config.mechanism.beta_deg, 45.0)
         self.assertEqual(config.mechanism.motor_heights, (8.0, 15.0, 22.0))
-        self.assertEqual(config.calibration.drive_current_a, 0.5)
+        self.assertEqual(config.calibration.drive_current_a, 2.0)
         self.assertEqual(config.calibration.max_q_current_a, 6.0)
         self.assertEqual(config.calibration.motor_kv, 127.2)
         self.assertEqual(config.calibration.firmware_max_current_a, 2.0)
-        self.assertEqual(config.calibration.current_limit_scale, 0.25)
         self.assertEqual(config.safety.velocity_rpy_max_deg_s, 10.0)
         self.assertEqual(config.safety.velocity_motor_max_rev_s, 0.5)
         self.assertEqual(config.safety.state_publish_hz, 20.0)
-        self.assertEqual(config.safety.max_current_a, 0.8)
+        self.assertEqual(config.safety.max_current_a, 1.5)
 
     def test_round_trip_and_atomic_replace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -76,6 +75,21 @@ class ConfigTests(unittest.TestCase):
         config = AppConfig()
         config.calibration.max_q_current_a = 0.4
         with self.assertRaises(ConfigError):
+            config.validate()
+
+    def test_currents_must_respect_firmware_mirrors(self):
+        AppConfig().validate()  # defaults: drive = firmware stall current = 2 A
+        config = AppConfig()
+        config.safety.max_current_a = 2.5
+        with self.assertRaisesRegex(ConfigError, "servo.max_current_A"):
+            config.validate()
+        config = AppConfig()
+        config.calibration.drive_current_a = 2.5
+        with self.assertRaisesRegex(ConfigError, "servo.max_current_A"):
+            config.validate()
+        config = AppConfig()
+        config.calibration.max_q_current_a = 2.0
+        with self.assertRaisesRegex(ConfigError, "过流"):
             config.validate()
 
 

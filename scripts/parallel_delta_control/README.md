@@ -48,7 +48,7 @@ raw_target_i = z_i + s_i × motor_target_deg_i / 360
 | gear_radius / pinion_radius | 28 / 8 mm | 外观和底座包络参数 |
 | rod_diameter / motor_radius | 8 / 14 mm | 杆件/电机外观参数 |
 
-当前前端默认传动与安全参数：ID `[1,2,3]`、方向 `[-1,1,1]`、总减速比 `17.76`；速度/加速度上限均为 `100`，状态发布默认 `20 Hz`（服务端遥测最高限制 20 Hz，避免前端刷新/重连阻塞实物控制），反馈姿态裕量 `10°`，电机软限位 `±1066°`，`max_move=5000°`，`kp_scale=kd_scale=1`，`maximum_torque=1 N·m`，`max_current_a=0.8 A`，FK 容差 `1e-9`、最大迭代 `300`，姿态分支阈值 `300°`，反馈跳变阈值 `1000°`。这些值来自当前实物配置，不能替代机械限位和独立急停。
+当前前端默认传动与安全参数：ID `[1,2,3]`、方向 `[-1,1,1]`、总减速比 `17.76`；速度/加速度上限均为 `100`，状态发布默认 `20 Hz`（服务端遥测最高限制 20 Hz，避免前端刷新/重连阻塞实物控制），反馈姿态裕量 `10°`，电机软限位 `±1066°`，`max_move=5000°`，`kp_scale=kd_scale=1`，`maximum_torque=1 N·m`，`max_current_a=1.5 A`，FK 容差 `1e-9`、最大迭代 `300`，姿态分支阈值 `300°`，反馈跳变阈值 `1000°`。这些值来自当前实物配置，不能替代机械限位和独立急停。
 
 几何修改只改变模型；它不会自动证明实物无干涉或可达。
 
@@ -170,9 +170,9 @@ python3 main.py --hardware --channel can1 --ids 1,2,3
 
 默认标定速度 `1.5 rev/s`、加速度 `3 rev/s²`、工作电流 `drive_current_a=0.5 A`、独立保护阈值 `max_q_current_a=6 A`、堵转速度阈值 `0.04 rev/s`、位置漂移阈值 `2°`、单阶段超时 `30 s`。堵转搜索使用 `position=NaN` 的纯速度位置命令，速度和加速度由 moteus 固件轨迹器控制，包含换向减速，不使用上位机直接电流调速。
 
-固件源码表明 `ilimit_scale` 只缩放 PID 积分项的 `ilimit`，并不限制 P/D 或最终 Q 轴总电流；`fixed_current_override` 是固定电流/合成电角度路径，也不是普通速度模式的限流。因此最终输出通过 `maximum_torque` 限制，并按实际电机 Kv 换算：`Kt=(3/2)*(1/√3)*(60/(2π))/Kv`，在现有 `rotor_to_output_ratio=1` 约定下 `maximum_torque=drive_current_a*Kt`。`motor_kv` 和真实固件 `servo.max_current_A` 都必须填写，当前默认分别为 `127.2` 和 `2 A`，更换电机或固件配置时必须同步修改。
+固件源码表明 `ilimit_scale` 只缩放 PID 积分项的 `ilimit`，并不限制 P/D 或最终 Q 轴总电流；`fixed_current_override` 是固定电流/合成电角度路径，也不是普通速度模式的限流。因此最终输出通过 `maximum_torque` 限制，并按实际电机 Kv 换算：`Kt=(3/2)*(1/√3)*(60/(2π))/Kv`，在现有 `rotor_to_output_ratio=1` 约定下 `maximum_torque=drive_current_a*Kt`。上位机不下发 `ilimit_scale`（固件默认 1.0）。固件参数在配置里只做镜像，用于校验和显示，必须与固件一致：`motor_kv`（默认 `127.2`）、`firmware_max_current_a`=固件 `servo.max_current_A`（默认 `2 A`，即允许的堵转电流，触顶只报 102 警告）、`max_q_current_a`=固件独立的硬过流故障阈值（默认 `6 A`）。标定电流 `drive_current_a` 默认等于堵转电流 `2 A`，不得大于 `firmware_max_current_a`。
 
-故障 102（指令最大扭矩限幅）全局仅记录警告，不锁存或中断流程；故障 99（固件电流限值）、其他真实控制器故障、Mode.FAULT 和标定过流仍立即中止并失能。Mode.TIMEOUT 与上位机阶段超时只中止当前标定，不主动失能。保护阈值必须大于工作电流。回零阶段使用位置轨迹和 `ilimit_scale=drive_current_a/firmware_max_current_a`。使用前必须确认 Kv、固件限值、机械堵转强度和热承受能力。该功能不能替代独立硬件急停，也不保证堵转不会损坏机构。
+故障 102（指令最大扭矩限幅）全局仅记录警告，不锁存或中断流程；故障 99（固件电流限值）、其他真实控制器故障、Mode.FAULT 和标定过流仍立即中止并失能。Mode.TIMEOUT 与上位机阶段超时只中止当前标定，不主动失能。保护阈值必须大于工作电流。回零阶段使用位置轨迹，扭矩限制仍为 `drive_current_a*Kt`。使用前必须确认 Kv、固件限值、机械堵转强度和热承受能力。该功能不能替代独立硬件急停，也不保证堵转不会损坏机构。
 
 ## 6. 动态配置与保存
 
@@ -209,14 +209,14 @@ python3 main.py --hardware --channel can1 --ids 1,2,3
 
 速度接口在控制器内按 `position_target += raw_velocity * dt` 累加三个电机的有限位置目标，再发送位置与速度前馈，不再使用 `position=NaN`。RPY 速度根据当前姿态的机构 Jacobian 实时转换成三轴电机速度，并受速度接口独立上限约束。网页正解和逆解均提供三轴速度拖动条；下发 `[0,0,0]` 等同于 hold：退出速度模式，在**当前实际位置**（而非可能领先反馈的积分目标）保持；若当前已失能则保持失能、不报错，避免 Stop 后松开拖动条又把电机使能。RPY 某一轴到达限位时仅屏蔽该轴，其他轴可继续运动；电机软限位触发时整组零速。限位不锁存错误，反向输入可恢复；积分目标领先实际反馈不超过 `velocity_follow_error_deg`（默认 `30°` 电机角），轴受阻时目标不会持续累加，该轴速度前馈置零并提示 `follow_limited`，解除阻挡后不会突然冲出；Stop、位置命令、标定和配置修改会退出速度模式。
 
-所有位置/速度命令统一受 `safety.max_current_a`（默认 `0.8 A`）约束：按电机 Kv 换算成 `maximum_torque`，并携带 `ilimit_scale=max_current_a/firmware_max_current_a`。极限标定仍使用其独立工作电流和保护阈值。
+所有位置/速度命令统一受 `safety.max_current_a`（默认 `1.5 A`）约束：按电机 Kv 换算成 `maximum_torque`（不大于 `firmware_max_current_a`）；不下发 `ilimit_scale`。极限标定仍使用其独立工作电流和保护阈值。
 
 FastAPI 文档位于 `/api/docs`。服务默认只绑定 localhost；不要在无认证和额外安全隔离的情况下暴露到不受信任网络。
 
 ## 8. 安全行为
 
 - 三轴目标在全部计算和限幅通过后才原子更新，失败不部分运动；
-- 每个位置周期命令包含速度、加速度、可选扭矩和 watchdog；极限标定额外携带 `ilimit_scale` 并监测 Q 轴电流；
+- 每个位置周期命令包含速度、加速度、可选扭矩和 watchdog；极限标定改用 `drive_current_a` 换算的扭矩限制并监测 Q 轴电流；
 - 关键电机离线、反馈过期或位置跳变会停止当前轨迹/速度命令，但不主动发送 STOP；真实 FAULT/故障码仍整组失能，Mode.TIMEOUT 使用限流位置命令恢复保持；
 - 目标 FK 采用最大 2°套轴角步长的路径延续；中间数值步骤检查收敛、条件指标和分支连续性，最终目标按“限位内或严格向内恢复”检查 RPY 与电机角；
 - 若逆解的直接路径接近奇异或不收敛，不放宽阈值；自动分别预检“当前位置→直立点”和“直立点→目标”，通过后用**连续三次样条**实际绕行：端点零速、中间 waypoint 无停顿，速度和加速度连续，指定到达时间为总时长；实际样条还会采样复核 FK、软限位和条件数；

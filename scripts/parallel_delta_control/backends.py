@@ -19,6 +19,14 @@ class BackendError(RuntimeError):
     pass
 
 
+class BackendCycleTimeout(BackendError):
+    """One cycle got no complete reply in time; the link may still be up.
+
+    A single lost CAN reply makes ``Transport.cycle`` wait for the full
+    timeout.  The controller tolerates this while feedback is still fresh.
+    """
+
+
 def make_query_resolution() -> moteus.QueryResolution:
     query = moteus.QueryResolution()
     query.q_current = mp.F32
@@ -97,7 +105,6 @@ class MoteusBackend:
     async def cycle(self, targets_rev: dict[int, float] | None,
                     safety: SafetyParams, *, command_stop: bool = False,
                     velocities_rev_s: dict[int, float] | None = None,
-                    current_limit_scale: float | None = None,
                     velocity_only: bool = False,
                     ) -> dict[int, dict[int, Any]]:
         if self.transport is None:
@@ -126,14 +133,12 @@ class MoteusBackend:
                     kwargs["kp_scale"] = safety.kp_scale
                 if safety.kd_scale is not None:
                     kwargs["kd_scale"] = safety.kd_scale
-                if current_limit_scale is not None:
-                    kwargs["ilimit_scale"] = float(current_limit_scale)
                 commands.append(controller.make_position(**kwargs))
         try:
             results = await asyncio.wait_for(
                 self.transport.cycle(commands), timeout=safety.cycle_timeout_s)
         except (asyncio.TimeoutError, TimeoutError) as exc:
-            raise BackendError("moteus 控制周期超时") from exc
+            raise BackendCycleTimeout("moteus 控制周期超时") from exc
         except Exception as exc:
             raise BackendError(f"moteus 通信失败: {exc}") from exc
         return {
